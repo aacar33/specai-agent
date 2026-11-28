@@ -149,6 +149,17 @@ def test_plan_with_invented_quote_gets_one_repair(make_loop):
     assert verdicts(requirements) == {"WT-01": "PASS", "WT-02": "PASS", "WT-03": "PASS"}
 
 
+def test_plan_that_drops_a_contracted_value_cannot_pass(make_loop):
+    plan = invented_plan()
+    plan["requirements"][0]["clauses"] = ['prints the line "lines: 3"', "exits with code 0"]
+    plan["requirements"][0]["scenarios"][0]["clauses"] = [1, 2]
+    script = Script(plan=plan, **{"plan-repair": plan})
+    loop, _ = make_loop(script)
+    requirements = loop.run()
+    assert 'no clause containing the contracted value "words: 9"' in " ".join(requirements[0]["reasons"])
+    assert verdicts(requirements)["WT-01"] == "INCONCLUSIVE"
+
+
 def test_unrepaired_invented_quote_blocks_the_requirement(make_loop):
     script = Script(plan=invented_plan(), **{"plan-repair": invented_plan()})
     loop, _ = make_loop(script)
