@@ -7,7 +7,7 @@ import re
 from html import escape
 from pathlib import Path
 
-from .report import action, expectation, format_value, observation, plain_problem
+from .report import action, expectation, format_value, observation, plain_problem, results_summary
 
 STAGE = {
     "probe": ("Probe", "The planner tried the product to learn how to run it. What it printed here is not the expected result."),
@@ -314,6 +314,29 @@ def _summary(phase, kinds) -> str:
     return ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
+def _log_scenarios(events):
+    found = {}
+    for event in events:
+        if event.get("kind") != "case_end" or not event.get("case_id"):
+            continue
+        detail = event.get("detail") or {}
+        message = event.get("message") or ""
+        final = {"status": detail.get("status"), "reason": detail.get("reason") or ""}
+        assertions = detail.get("results") or []
+        if detail.get("status") == "FAIL" and "product defect" in message.lower():
+            final["category"] = "product_defect"
+            final["assertions"] = assertions
+        steps = (detail.get("test") or {}).get("steps") or []
+        found[event["case_id"]] = {
+            "id": event["case_id"],
+            "title": detail.get("title") or "",
+            "requirement": detail.get("requirement") or "",
+            "final": final,
+            "execution": {"steps": steps, "assertions": assertions},
+        }
+    return list(found.values())
+
+
 def render_log(events: list[dict]) -> str:
     finals = {event.get("case_id"): event for event in events if event.get("kind") == "case_end" and event.get("case_id")}
     prepared = _prepare(events)
@@ -344,7 +367,7 @@ def render_log(events: list[dict]) -> str:
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Run log</title>
 <style>
-body {{ font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 860px; color: #1f2328; background: #fff; color-scheme: light; padding: 0 1rem 3rem; }}
+body {{ font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 980px; color: #1f2328; background: #fff; color-scheme: light; padding: 0 1rem 3rem; }}
 nav {{ display: flex; flex-wrap: wrap; gap: .4rem .8rem; margin: 1rem 0 1.5rem; }}
 nav a {{ color: #0969da; }}
 section {{ border-top: 2px solid #d0d7de; margin-top: 1.6rem; padding-top: .6rem; }}
@@ -354,10 +377,17 @@ time {{ color: #57606a; font-size: 13px; }}
 .badge {{ display: inline-block; padding: 0 .45rem; border-radius: 1rem; font-weight: 600; font-size: 12px; background: #eaeef2; }}
 .pass {{ background: #dafbe1; color: #116329; }} .fail {{ background: #ffebe9; color: #a40e26; }}
 .warn {{ background: #fff8c5; color: #7d4e00; }}
+.tally {{ display: flex; flex-wrap: wrap; gap: .5rem; margin: .4rem 0 1rem; }}
+.tally span {{ background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 8px; padding: .35rem .7rem; }}
+.tally .pass {{ border-color: #aceebb; }} .tally .fail {{ border-color: #ffcecb; }} .tally .warn {{ border-color: #f8e3a1; }}
+table {{ border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }}
+th, td {{ border: 1px solid #d0d7de; padding: .4rem .5rem; text-align: left; vertical-align: top; }}
+th {{ background: #f6f8fa; }}
 .hit {{ color: #116329; }} .miss {{ color: #a40e26; }}
 h3 {{ font-size: 1rem; margin: 0 0 .3rem; }}
 </style></head><body>
 <h1>Run log</h1>
+{results_summary(_log_scenarios(events), link=False)}
 <p>{_e(lead)}</p>
 <nav>{''.join(nav)}</nav>
 {''.join(sections)}
