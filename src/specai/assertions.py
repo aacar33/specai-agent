@@ -164,7 +164,60 @@ def form_problems(assertion: dict) -> list[str]:
     return problems
 
 
-def grounding_problems(assertion: dict, requirement: str) -> list[str]:
+def _named_fixture(requirement: str, relative: str) -> bool:
+    leaf = relative.rsplit("/", 1)[-1]
+    return re.search(rf"(?<![\w./-]){re.escape(leaf)}(?![\w./-])", requirement) is not None
+
+
+def _conversions(requirement: str):
+    lowered = requirement.lower()
+    transforms = []
+    if "uppercase" in lowered:
+        transforms.append(str.upper)
+    if "lowercase" in lowered:
+        transforms.append(str.lower)
+    return transforms
+
+
+def _fixture_match(requirement: str, fixtures: dict[str, str] | None, expected: str):
+    """The named fixture after the stated conversion, when expected is that text or lacks its final line break."""
+    if not fixtures or not isinstance(expected, str):
+        return None
+    transforms = _conversions(requirement)
+    if not transforms:
+        return None
+    wanted = expected.replace("\r\n", "\n")
+    for name, content in fixtures.items():
+        if not _named_fixture(requirement, name):
+            continue
+        text = content.replace("\r\n", "\n")
+        for transform in transforms:
+            converted = transform(text)
+            if wanted == converted or (converted.endswith("\n") and wanted == converted[:-1]):
+                return name.rsplit("/", 1)[-1], converted, wanted != converted
+    return None
+
+
+def _fixture_expectation(requirement: str, fixtures: dict[str, str] | None, expected: str) -> bool:
+    """A named fixture after the conversion the requirement states is part of the contract."""
+    found = _fixture_match(requirement, fixtures, expected)
+    return bool(found and not found[2])
+
+
+def _fixture_correction(name: str, converted: str, *, basis: str, missing_break: bool) -> str:
+    shown = json.dumps(converted, ensure_ascii=False)
+    if missing_break:
+        text = (f"expected value is {name} after the conversion the requirement states, "
+                f"apart from the final line break. The expected text is {shown}.")
+    else:
+        text = (f"expected value is {name} after the conversion the requirement states. "
+                f"The expected text is {shown}.")
+    if basis == "literal":
+        text += " Mark the assertion inferred."
+    return text
+
+
+def grounding_problems(assertion: dict, requirement: str, fixtures: dict[str, str] | None = None) -> list[str]:
     """Check that each expectation is anchored in the contract, independently of any model."""
     problems = []
     quote = normalize(assertion.get("quote", ""))
@@ -180,18 +233,29 @@ def grounding_problems(assertion: dict, requirement: str) -> list[str]:
         elif not expected:
             problems.append("an empty expected value is never literal")
         elif quote and expected not in quote:
-            problems.append(
-                f"expected value {render(assertion.get('expected'))!r} does not appear in the quote; "
-                "copy it from the contract or mark the assertion inferred"
-            )
+            found = _fixture_match(requirement, fixtures, assertion.get("expected"))
+            if found:
+                problems.append(_fixture_correction(found[0], found[1], basis="literal", missing_break=found[2]))
+            else:
+                problems.append(
+                    f"expected value {render(assertion.get('expected'))!r} does not appear in the quote; "
+                    "copy it from the contract or mark the assertion inferred"
+                )
     elif (basis == "inferred" and assertion.get("compare") in {"equals", "contains", "not_contains"}
           and isinstance(assertion.get("expected"), str)):
-        expected = normalize(assertion.get("expected"))
-        if expected and expected not in normalize(requirement):
-            problems.append(
-                f"expected value {assertion.get('expected')!r} appears nowhere in the requirement. "
-                "What the probe observed is evidence of how to run the product, not the expected value. "
-                "Use text the requirement states. Reserve inferred for a value the contract implies "
-                "without spelling it, such as an exit code."
-            )
+        expected = assertion.get("expected")
+        if (normalize(expected) and normalize(expected) not in normalize(requirement)
+                and not _fixture_expectation(requirement, fixtures, expected)):
+            found = _fixture_match(requirement, fixtures, expected)
+            if found:
+                problems.append(_fixture_correction(found[0], found[1], basis="inferred", missing_break=True))
+            else:
+                problems.append(
+                    f"expected value {expected!r} appears nowhere in the requirement. "
+                    "What the probe observed is evidence of how to run the product, not the expected value. "
+                    "If the requirement says a named fixture is printed or converted, the expected text is "
+                    "that fixture after the conversion, including its line breaks. "
+                    "Use text the requirement states. Reserve inferred for a value the contract implies "
+                    "without spelling it, such as an exit code."
+                )
     return problems

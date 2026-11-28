@@ -17,7 +17,8 @@ from .evidence import Recorder
 from .history import Journal
 from .llm import LlamaModels, ModelError
 from .policy import Policy, PolicyError, Toolbox
-from .report import write_reports
+from .logbook import write_log
+from .report import qualification_gaps, verdict_sentence, write_reports
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL_CONFIG = ROOT / "specai.local.json"
@@ -118,14 +119,20 @@ def run(args) -> int:
         loop = Loop(contract, policy, toolbox, models, trace=journal.trace)
         requirements = loop.run()
         for item in requirements:
-            journal.trace("decision", "verdict", f"{item['id']} {item['verdict']}", "", {"reasons": item["reasons"]})
+            journal.trace("decision", "verdict", verdict_sentence(item, loop.scenarios), "",
+                          {"reasons": item["reasons"]})
         results = build_results(loop, contract, policy, models, run_id, started, requirements)
         results["dashboard_id"] = journal.id
         report = write_reports(run_dir, results)
-        journal.finish(run_status(results), {"execution": {
+        write_log(run_dir)
+        summary = {"execution": {
             "passed": results["counts"]["PASS"],
             "scenarios": scenario_tally(loop.scenarios),
-        }, "counts": results["counts"], "report": str(report)})
+        }, "counts": results["counts"], "report": str(report)}
+        gaps = qualification_gaps(requirements, loop.scenarios)
+        if gaps:
+            summary["coverage_gaps"] = gaps
+        journal.finish(run_status(results), summary)
     except KeyboardInterrupt:
         journal.finish("CANCELLED", error="interrupted")
         raise
@@ -149,6 +156,8 @@ def report(args) -> int:
     run_dir = Path(args.run).resolve()
     results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
     print(write_reports(run_dir, results))
+    if (run_dir / "run.jsonl").is_file():
+        print(write_log(run_dir))
     return 0
 
 

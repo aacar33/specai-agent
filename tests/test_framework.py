@@ -1,8 +1,10 @@
+import json
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from specai.agent import quote_value, review_decision
 from specai.assertions import evaluate, form_problems, grounding_problems
 from specai.llm import repetitive
 from specai.contract import ContractError, load_contract
@@ -148,6 +150,44 @@ def test_form_check(kind, arg, compare, expected, bad):
     assert bool(form_problems(assertion)) is bad
 
 
+def test_quoted_value_is_checked_literally():
+    pattern = {"compare": "matches", "expected": "THE QUICK BROWN FOX", "basis": "inferred",
+               "quote": 'starting with "THE QUICK BROWN FOX"', "extract": {"kind": "regex", "arg": "^THE QUICK BROWN FOX"}}
+    quote_value(pattern)
+    assert pattern["compare"] == "equals" and pattern["basis"] == "literal"
+    whole = {"compare": "matches", "expected": "lines: 3", "basis": "inferred",
+             "quote": 'prints the line "lines: 3"', "extract": {"kind": "whole", "arg": ""}}
+    quote_value(whole)
+    assert whole["compare"] == "contains" and whole["basis"] == "literal"
+    regex = {"compare": "matches", "expected": r"\d+", "basis": "inferred",
+             "quote": "exits with code 0", "extract": {"kind": "whole", "arg": ""}}
+    quote_value(regex)
+    assert regex["compare"] == "matches" and regex["basis"] == "inferred"
+
+
+def test_quoted_pattern_does_not_refuse_a_proved_test():
+    test = {"assertions": [
+        {"compare": "equals", "expected": "THE QUICK BROWN FOX\nJUMPS OVER\nTHE LAZY DOG\n", "basis": "inferred",
+         "quote": "prints the file content converted to uppercase"},
+        {"compare": "matches", "expected": "THE QUICK BROWN FOX", "basis": "inferred",
+         "quote": 'starting with "THE QUICK BROWN FOX"'},
+    ]}
+    response = {"clauses": [{"clause": "WT-02-C1", "proved": True, "reason": "whole file"},
+                            {"clause": "WT-02-C2", "proved": True, "reason": "starts with"}],
+                "inferred": [{"assertion": 1, "accepted": True, "reason": "fixture"},
+                             {"assertion": 2, "accepted": False, "reason": "should be literal"}],
+                "problems": ["Assertion 2's basis should be literal rather than inferred."],
+                "approve": False}
+    approved, feedback = review_decision(response, test, ["WT-02-C1", "WT-02-C2"])
+    assert approved and feedback == []
+    refused = {"clauses": [{"clause": "WT-02-C1", "proved": False, "reason": "not the file"}],
+               "inferred": [{"assertion": 1, "accepted": False, "reason": "not in the quote"}],
+               "problems": ["Assertion 1 is not the converted file."], "approve": False}
+    file_only = {"assertions": [test["assertions"][0]]}
+    approved, feedback = review_decision(refused, file_only, ["WT-02-C1"])
+    assert not approved and feedback
+
+
 def test_repetitive_tail_is_recognised():
     assert repetitive(('}, 1' * 80))
     assert not repetitive('{"steps": [{"tool": "run_process"}]}')
@@ -166,3 +206,28 @@ def test_grounding_check():
     assert grounding_problems({**inferred, "compare": "equals", "expected": 0}, requirement) == []
     copied = {"quote": 'prints "hello"', "basis": "inferred", "compare": "equals", "expected": "goodbye"}
     assert grounding_problems(copied, 'Running the program prints "hello".')
+
+
+def test_converted_fixture_is_grounded():
+    requirement = ('Running `upper sample.txt` prints the file content converted to uppercase, '
+                   'starting with "THE QUICK BROWN FOX".')
+    fixture = "the quick brown fox\njumps over\nthe lazy dog\n"
+    assertion = {"quote": "prints the file content converted to uppercase", "basis": "inferred",
+                 "compare": "equals", "expected": fixture.upper()}
+    fixtures = {"sample.txt": fixture}
+    assert grounding_problems(assertion, requirement, fixtures) == []
+    assert grounding_problems({**assertion, "expected": "words: 7"}, requirement, fixtures)
+    assert grounding_problems({**assertion, "expected": "THE LAZY CAT\n"}, requirement, fixtures)
+    assert grounding_problems(assertion, requirement, {"other.txt": fixture})
+    assert grounding_problems({**assertion, "expected": fixture}, requirement, fixtures)
+    short = grounding_problems({**assertion, "expected": fixture.upper()[:-1]}, requirement, fixtures)
+    assert short and "final line break" in short[0]
+    assert json.dumps(fixture.upper()) in short[0]
+    literal = grounding_problems({**assertion, "basis": "literal"}, requirement, fixtures)
+    assert literal and "Mark the assertion inferred" in literal[0]
+    assert json.dumps(fixture.upper()) in literal[0]
+    lower = {"quote": "prints the file content converted to lowercase", "basis": "inferred",
+             "compare": "equals", "expected": "THE QUICK BROWN FOX\n".lower()}
+    assert grounding_problems(
+        lower, "Running `lower sample.txt` prints the file content converted to lowercase.",
+        {"sample.txt": "THE QUICK BROWN FOX\n"}) == []

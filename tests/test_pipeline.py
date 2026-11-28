@@ -5,7 +5,8 @@ from pathlib import Path
 from conftest import WORDTOOL_TESTS, FakeModels, Script, check, step
 from specai import cli
 from specai.cli import scenario_tally
-from specai.report import render_html
+from specai.logbook import render_log, render_text_log
+from specai.report import qualification_gaps, render_html
 
 
 def test_refused_scenarios_are_not_counted_as_planned():
@@ -48,6 +49,29 @@ def test_defect_must_cite_a_failed_assertion(make_loop):
     requirements = loop.run()
     assert verdicts(requirements)["WT-01"] == "INCONCLUSIVE"
     assert loop.scenarios[0]["triage"]["category"] == "uncertain"
+
+
+def test_converted_fixture_is_an_acceptable_expectation(make_loop):
+    text = (Path(__file__).resolve().parents[1] / "examples" / "wordtool" / "fixtures" / "sample.txt"
+            ).read_text(encoding="utf-8").replace("\r\n", "\n")
+    tests = copy.deepcopy(WORDTOOL_TESTS)
+    tests["WT-02-S1"]["assertions"] = [
+        check(1, "stdout", "whole", "", "equals", text.upper(), "WT-02-C1",
+              "prints the file content converted to uppercase", "inferred"),
+    ]
+    prompts = []
+
+    def write(prompt, schema, meta):
+        prompts.append(prompt)
+        return tests[meta["scenario"]]
+
+    loop, _ = make_loop(Script(**{"test": write}))
+    requirements = loop.run()
+    assert "that fixture after the conversion the requirement states" in prompts[0]
+    assert loop.scenarios[1]["review"]["source"] == "reviewer"
+    assert loop.scenarios[1]["final"]["status"] == "PASS"
+    assert loop.scenarios[1]["final"]["assertions"][0]["actual"] == text.upper()
+    assert verdicts(requirements)["WT-02"] == "PASS"
 
 
 def test_probe_observation_is_not_accepted_as_the_expectation(make_loop):
@@ -168,6 +192,41 @@ def test_reviewer_rejection_leads_to_one_revision(make_loop):
     assert models.sessions == ["planner", "reviewer", "planner", "reviewer"]
 
 
+def test_revision_missing_the_final_line_break_is_corrected_once(make_loop):
+    fixture = (Path(__file__).resolve().parents[1] / "examples" / "wordtool" / "fixtures" / "sample.txt"
+               ).read_text(encoding="utf-8").replace("\r\n", "\n")
+    prompts = []
+
+    def review(prompt, schema, meta):
+        ids = schema["properties"]["clauses"]["items"]["properties"]["clause"]["enum"]
+        approve = meta["scenario"] != "WT-02-S1"
+        return {"clauses": [{"clause": clause, "proved": approve, "reason": "needs the whole file"} for clause in ids],
+                "inferred": [], "problems": [], "approve": approve}
+
+    def revise(prompt, schema, meta):
+        if meta["scenario"] != "WT-02-S1":
+            return WORDTOOL_TESTS[meta["scenario"]]
+        return {"steps": [step("upper", "sample.txt")], "assertions": [
+            check(1, "stdout", "whole", "", "equals", fixture.upper()[:-1], "WT-02-C1",
+                  "prints the file content converted to uppercase", "inferred"),
+        ]}
+
+    def revise_retry(prompt, schema, meta):
+        prompts.append(prompt)
+        return {"steps": [step("upper", "sample.txt")], "assertions": [
+            check(1, "stdout", "whole", "", "equals", fixture.upper(), "WT-02-C1",
+                  "prints the file content converted to uppercase", "inferred"),
+        ]}
+
+    loop, _ = make_loop(Script(review=review, revise=revise, **{"revise-retry": revise_retry}))
+    requirements = loop.run()
+    assert "final line break" in prompts[0]
+    assert "THE LAZY DOG\\\\n" in prompts[0]
+    assert loop.scenarios[1]["final"]["status"] == "PASS"
+    assert loop.scenarios[1]["final"]["assertions"][0]["actual"] == fixture.upper()
+    assert verdicts(requirements)["WT-02"] == "PASS"
+
+
 def wrong_location_tests():
     tests = copy.deepcopy(WORDTOOL_TESTS)
     tests["WT-01-S1"]["assertions"][1]["field"] = "stderr"
@@ -232,6 +291,23 @@ def test_unrepaired_invented_quote_blocks_the_requirement(make_loop):
     requirements = loop.run()
     assert "not an exact quote" in " ".join(requirements[0]["reasons"])
     assert verdicts(requirements) == {"WT-01": "INCONCLUSIVE", "WT-02": "PASS", "WT-03": "PASS"}
+
+
+def test_probe_stops_before_a_requirement_command(make_loop):
+    def probe(prompt, schema, meta):
+        if meta["turn"] == 1:
+            return {"reasoning": "see the count", "action": step("count", "sample.txt")}
+        if meta["turn"] == 2:
+            return {"reasoning": "help", "action": step("--help")}
+        return {"reasoning": "read the fixture", "action": {"tool": "read_file", "args": {"path": "sample.txt"}}}
+
+    loop, _ = make_loop(Script(probe=probe))
+    loop.run()
+    assert "as a test" in loop.probes[0]["error"]
+    assert "result" not in loop.probes[0]
+    assert loop.probes[1]["result"]["stdout"].startswith("usage: wordtool")
+    assert len(loop.probes) == 2
+    assert any("requirement commands run for the first time as tests" in item["message"] for item in loop.decisions)
 
 
 def test_policy_refusal_during_probe_is_recorded(make_loop):
@@ -315,3 +391,120 @@ def test_report_escapes_product_output():
     }
     html = render_html(results)
     assert "<script>alert" not in html and "&lt;script&gt;" in html
+
+
+def test_unqualified_requirement_is_named_alongside_a_defect():
+    requirements = [
+        {"id": "WT-01", "verdict": "FAIL"},
+        {"id": "WT-02", "verdict": "INCONCLUSIVE"},
+        {"id": "WT-03", "verdict": "PASS"},
+    ]
+    scenarios = [
+        {"requirement": "WT-01", "final": {"status": "FAIL"}},
+        {"requirement": "WT-02", "final": {"status": "NOT_RUN"}},
+        {"requirement": "WT-03", "final": {"status": "PASS"}},
+    ]
+    assert qualification_gaps(requirements, scenarios) == {
+        "WT-02": ["No test was accepted. This requirement was not tested and was not qualified."],
+    }
+    settled = [
+        {"id": "WT-02", "verdict": "INCONCLUSIVE"},
+    ]
+    ran = [{"requirement": "WT-02", "final": {"status": "FAIL", "category": "uncertain"}}]
+    assert qualification_gaps(settled, ran) == {
+        "WT-02": ["This requirement was not qualified. What ran did not settle it."],
+    }
+
+
+def test_report_says_what_ran_and_what_did_not():
+    results = {
+        "run_id": "r", "target": "wordtool", "started_at": "now", "seconds": 90, "qualified": False,
+        "counts": {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 1},
+        "contract": {"path": "contract.md", "sha256": "x"}, "models": {}, "probes": [],
+        "interface": {"summary": "A command line tool.", "operations": []},
+        "model_calls": {"count": 1, "seconds": 2},
+        "requirements": [
+            {"id": "WT-01", "verdict": "FAIL",
+             "text": 'Running count sample.txt prints the line "words: 9".',
+             "reasons": ["WT-01-C1 was not verified"],
+             "clauses": [{"id": "WT-01-C1", "quote": 'the line "words: 9"', "verified": False}]},
+            {"id": "WT-02", "verdict": "INCONCLUSIVE", "text": "Running upper sample.txt prints uppercase.",
+             "reasons": [], "clauses": [{"id": "WT-02-C1", "quote": "prints uppercase", "verified": False}]},
+        ],
+        "scenarios": [
+            {"id": "WT-01-S1", "requirement": "WT-01", "title": "Count the sample", "kind": "positive",
+             "situation": "Run count on sample.txt.", "clauses": ["WT-01-C1"],
+             "review": {"approved": True, "feedback": [], "source": "reviewer"},
+             "execution": {"status": "FAIL", "steps": [{"tool": "run_process", "args": {"args": ["count", "sample.txt"]},
+                         "result": {"exit_code": 0, "stdout": "words: 7\n", "stderr": ""}}],
+                         "assertions": [{"clause": "WT-01-C1", "field": "stdout", "extract": {"kind": "line", "arg": "1"},
+                                         "compare": "equals", "expected": "words: 9", "passed": False, "actual": "words: 7"}]},
+             "triage": {"category": "product_defect", "reason": "observed words: 7"},
+             "final": {"status": "FAIL", "category": "product_defect", "reason": "observed words: 7",
+                       "assertions": [{"clause": "WT-01-C1", "field": "stdout", "extract": {"kind": "line", "arg": "1"},
+                                      "compare": "equals", "expected": "words: 9", "passed": False, "actual": "words: 7"}]}},
+            {"id": "WT-02-S1", "requirement": "WT-02", "title": "Uppercase the sample", "kind": "positive",
+             "situation": "Run upper on sample.txt.", "clauses": ["WT-02-C1"],
+             "test": {"steps": [{"tool": "run_process", "args": {"args": ["upper", "sample.txt"]}}],
+                      "assertions": []},
+             "review": {"approved": False, "source": "grounding",
+                        "feedback": ["Assertion 1: quote must be an exact, contiguous span of the requirement text"]},
+             "final": {"status": "NOT_RUN", "reason": "quote must be an exact, contiguous span of the requirement text",
+                       "assertions": []}},
+        ],
+    }
+    html = render_html(results)
+    assert "This run did not meet the contract" in html
+    assert "words: 7" in html and "words: 9" in html
+    assert "product defect" in html
+    assert "was not verified" not in html
+    assert "What did not run" in html
+    assert "not a continuous span of the requirement" in html
+    assert "No test was accepted" in html
+    assert "Count the sample" in html
+
+
+def test_run_log_is_stages_not_raw_records():
+    events = [
+        {"at": "2026-11-28T14:00:00+00:00", "kind": "decision", "phase": "probe", "message": "ran",
+         "detail": {"tool": "run_process", "args": {"args": ["count", "sample.txt"]},
+                    "observed": "{\"exit_code\": 0, \"stdout\": \"words: 7\\n\", \"stderr\": \"\"}"}},
+        {"at": "2026-11-28T14:01:00+00:00", "kind": "decision", "phase": "review", "message": "WT-01-S1 rejected",
+         "detail": {"feedback": ["quote must be an exact, contiguous span of the requirement text"]}},
+        {"at": "2026-11-28T14:02:00+00:00", "kind": "decision", "phase": "execute", "message": "WT-01-S1 FAIL",
+         "detail": {"error": None}},
+        {"at": "2026-11-28T14:02:01+00:00", "kind": "case_end", "phase": "execute", "case_id": "WT-01-S1",
+         "message": "WT-01-S1 FAIL",
+         "detail": {"status": "FAIL", "title": "Count the sample", "results": [
+             {"field": "stdout", "extract": {"kind": "line", "arg": "2"}, "compare": "equals",
+              "expected": "words: 9", "actual": "words: 7", "passed": False}]}},
+    ]
+    html = render_log(events)
+    assert "Probe" in html and "Review" in html and "Running tests" in html
+    assert "words: 7" in html and "Refused" in html and "Failed" in html
+    assert '"args"' not in html and "stdin_fixture" not in html
+
+
+def test_text_log_records_the_question_and_the_answer():
+    events = [
+        {"at": "2026-11-28T14:00:00+00:00", "kind": "progress", "phase": "model",
+         "message": "planner is writing the test answer", "detail": {}},
+        {"at": "2026-11-28T14:01:00+00:00", "kind": "decision", "phase": "test",
+         "message": "WT-01-S1 cannot be run as written; asking for a correction",
+         "detail": {"problems": ["'}, ' is not a line number"]}},
+    ]
+    calls = [{
+        "role": "planner", "phase": "test", "meta": {"scenario": "WT-01-S1"},
+        "request": {"messages": [
+            {"role": "system", "content": "You write executable tests."},
+            {"role": "user", "content": "Write one test for WT-01-S1.\nUse the contract, not the probe."},
+        ], "response_format": {"type": "json_schema", "json_schema": {"name": "test"}}},
+        "response": '{"assertions": [{"extract": {"arg": "}, "}}]}',
+        "seconds": 12.5, "finish_reason": "stop",
+    }]
+    text = render_text_log(events, calls)
+    assert "Asked" in text and "Write one test for WT-01-S1." in text
+    assert "You write executable tests." in text
+    assert '"}, "' in text or "}, " in text
+    assert "not a line number" in text
+    assert "json_schema" not in text

@@ -111,7 +111,7 @@ class Script:
                     "unknowns": []}
         if phase in {"plan", "plan-repair"}:
             return WORDTOOL_PLAN
-        if phase in {"test", "test-retry", "revise", "repair"}:
+        if phase in {"test", "test-retry", "revise", "revise-retry", "repair"}:
             return self.tests[meta["scenario"]]
         if phase in {"review", "re-review", "repair-review"}:
             ids = schema["properties"]["clauses"]["items"]["properties"]["clause"]["enum"]
