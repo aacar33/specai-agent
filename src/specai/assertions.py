@@ -133,6 +133,32 @@ def evaluate(assertion: dict, observation: dict) -> dict:
     return {"passed": compare(actual, assertion["compare"], assertion["expected"]), "actual": actual, "error": None}
 
 
+def form_problems(assertion: dict) -> list[str]:
+    """Catch assertions that could never evaluate, before anyone reviews them."""
+    problems = []
+    kind, arg = assertion["extract"]["kind"], assertion["extract"]["arg"]
+    if kind == "line" and not re.fullmatch(r"-?[1-9]\d*", arg.strip()):
+        problems.append(f"extract line needs a non-zero line number as arg, got {arg!r}")
+    elif kind == "regex":
+        try:
+            re.compile(arg)
+        except re.error as error:
+            problems.append(f"extract regex arg is not a valid pattern: {error}")
+        if not arg or len(arg) > PATTERN_LIMIT:
+            problems.append(f"extract regex needs a pattern of 1 to {PATTERN_LIMIT} characters")
+    elif kind in {"json_pointer", "json_count"} and arg and not arg.startswith("/"):
+        problems.append(f"extract {kind} arg must be '' or start with '/', got {arg!r}")
+    expected = assertion["expected"]
+    if assertion["compare"] == "matches":
+        try:
+            re.compile(render(expected))
+        except re.error as error:
+            problems.append(f"matches expects a valid regular expression: {error}")
+    elif assertion["compare"] == "type" and render(expected) not in TYPES:
+        problems.append(f"type expects one of {', '.join(TYPES)}, got {render(expected)!r}")
+    return problems
+
+
 def grounding_problems(assertion: dict, requirement: str) -> list[str]:
     """Check that each expectation is anchored in the contract, independently of any model."""
     problems = []
@@ -143,9 +169,12 @@ def grounding_problems(assertion: dict, requirement: str) -> list[str]:
     if basis not in BASES:
         problems.append("basis must be literal or inferred")
     elif basis == "literal":
+        expected = normalize(render(assertion.get("expected")))
         if assertion.get("compare") == "matches":
             problems.append("a regular-expression expectation is never literal; mark it inferred")
-        elif quote and normalize(render(assertion.get("expected"))) not in quote:
+        elif not expected:
+            problems.append("an empty expected value is never literal")
+        elif quote and expected not in quote:
             problems.append(
                 f"expected value {render(assertion.get('expected'))!r} does not appear in the quote; "
                 "copy it from the contract or mark the assertion inferred"

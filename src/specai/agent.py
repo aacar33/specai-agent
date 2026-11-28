@@ -11,7 +11,7 @@ import json
 import sys
 import time
 
-from .assertions import BASES, COMPARES, EXTRACT_KINDS, evaluate, grounding_problems, normalize, render
+from .assertions import BASES, COMPARES, EXTRACT_KINDS, evaluate, form_problems, grounding_problems, normalize, render
 from .llm import ModelError
 from .policy import TOOL_FIELDS, ToolError
 
@@ -106,6 +106,10 @@ class Loop:
             lines.append(f"run_process(args, stdin_fixture): runs `{command}` followed by args in a fresh copy of "
                          "the fixture directory. stdin_fixture names a fixture file piped to standard input, or "
                          "null. Observes exit_code, stdout, stderr.")
+            fixtures = self.policy.process["fixtures"]
+            if fixtures:
+                names = sorted(item.relative_to(fixtures).as_posix() for item in fixtures.rglob("*") if item.is_file())
+                lines.append("Fixture files present in every fresh copy: " + (", ".join(names[:40]) or "(none)"))
         if self.policy.files:
             lines.append("read_file(path): reads a file relative to the permitted root. Observes content, size, sha256.")
             lines.append("list_files(path): lists a directory relative to the permitted root, '.' for the root. "
@@ -336,6 +340,7 @@ class Loop:
                                 f"({test['steps'][step - 1]['tool']}) does not observe")
             if assertion["clause"] not in scenario["clauses"]:
                 problems.append(f"Assertion {index} cites a clause outside this scenario")
+            problems.extend(f"Assertion {index}: {problem}" for problem in form_problems(assertion))
             problems.extend(f"Assertion {index}: {problem}" for problem in grounding_problems(assertion, requirement))
         asserted = {assertion["clause"] for assertion in test["assertions"]}
         problems.extend(f"Clause {clause} has no assertion" for clause in scenario["clauses"] if clause not in asserted)
@@ -357,6 +362,11 @@ class Loop:
             prompt += ("\n\nA previous draft was rejected. Fix every problem below and return a complete test.\n"
                        + json.dumps({"problems": feedback, "previous": previous}, ensure_ascii=False))
         test = self.client_call(client, phase, prompt, self.test_schema(scenario), 1800, {"scenario": scenario["id"]})
+        for assertion in test["assertions"]:
+            value = normalize(render(assertion["expected"]))
+            if (assertion["basis"] == "inferred" and assertion["compare"] != "matches"
+                    and value and value in normalize(assertion["quote"])):
+                assertion["basis"] = "literal"
         return test, self.test_problems(scenario, test)
 
     def generate_tests(self, client):
@@ -395,9 +405,11 @@ class Loop:
             "the situation the contract describes and whether an assertion would prove the quoted outcome if it "
             "passed. For each assertion marked inferred, decide whether its expected value genuinely follows "
             "from the contract wording rather than from observed behaviour. List concrete problems only, and do "
-            "not ask for checks the contract does not require. Approve only when every clause is proved, every "
-            "inferred value is justified, and there are no problems.\n\n" + TEST_RULES
-            + "\n\nTools:\n" + self.tool_help() + "\n\n" + json.dumps({
+            "not ask for checks the contract does not require. Tests can only use the tools listed below, and "
+            "the product context describes setup that already exists. Approve only when every clause is proved, "
+            "every inferred value is justified, and there are no problems.\n\n" + TEST_RULES
+            + "\n\nTools:\n" + self.tool_help() + "\n\nContract:\n" + self.contract.context + "\n\n"
+            + "Proposed test:\n" + json.dumps({
                 "requirement": self.contract.requirements[scenario["requirement"]],
                 "scenario": {key: scenario[key] for key in ("title", "kind", "situation")},
                 "clauses": self.clause_quotes(scenario),

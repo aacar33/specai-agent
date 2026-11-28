@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from specai.assertions import evaluate, grounding_problems
+from specai.assertions import evaluate, form_problems, grounding_problems
 from specai.contract import ContractError, load_contract
 from specai.evidence import Recorder
 from specai.policy import Policy, PolicyError, ToolError, Toolbox
@@ -132,6 +132,21 @@ def test_missing_values_fail_with_a_reason():
     assert result["passed"] is False and "absent" in result["error"]
 
 
+@pytest.mark.parametrize("kind, arg, compare, expected, bad", [
+    ("line", "", "equals", "x", True),
+    ("line", "0", "equals", "x", True),
+    ("line", "-2", "equals", "x", False),
+    ("regex", "(", "equals", "x", True),
+    ("json_pointer", "items", "equals", "x", True),
+    ("json_count", "", "equals", 3, False),
+    ("whole", "", "matches", "[", True),
+    ("whole", "", "type", "list", True),
+])
+def test_form_check(kind, arg, compare, expected, bad):
+    assertion = {"extract": {"kind": kind, "arg": arg}, "compare": compare, "expected": expected}
+    assert bool(form_problems(assertion)) is bad
+
+
 def test_grounding_check():
     requirement = 'Running count prints the line "words: 9" and exits with code 0.'
     good = {"quote": 'the line "words: 9"', "basis": "literal", "compare": "equals", "expected": "words: 9"}
@@ -139,5 +154,6 @@ def test_grounding_check():
     assert grounding_problems({**good, "expected": "words: 7"}, requirement)
     assert grounding_problems({**good, "quote": "the line words 9"}, requirement)
     assert grounding_problems({**good, "compare": "matches", "expected": "words: \\d"}, requirement)
+    assert grounding_problems({**good, "compare": "contains", "expected": ""}, requirement)
     inferred = {"quote": "exits with code 0", "basis": "inferred", "compare": "matches", "expected": "\\d+"}
     assert grounding_problems(inferred, requirement) == []

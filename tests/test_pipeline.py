@@ -49,6 +49,39 @@ def test_ungrounded_expectation_is_retried_then_blocked(make_loop):
     assert verdicts(requirements)["WT-01"] == "INCONCLUSIVE"
 
 
+def test_malformed_extraction_is_caught_before_review(make_loop):
+    tests = copy.deepcopy(WORDTOOL_TESTS)
+    tests["WT-01-S1"]["assertions"][0]["extract"]["arg"] = ""
+    script = Script(tests=tests)
+    loop, _ = make_loop(script)
+    loop.run()
+    assert ("planner", "test-retry", "WT-01-S1") in script.phases
+    assert ("reviewer", "review", "WT-01-S1") not in script.phases
+    assert "non-zero line number" in loop.scenarios[0]["review"]["feedback"][0]
+
+
+def test_quoted_values_marked_inferred_become_literal(make_loop):
+    tests = copy.deepcopy(WORDTOOL_TESTS)
+    for assertion in tests["WT-01-S1"]["assertions"]:
+        assertion["basis"] = "inferred"
+    loop, _ = make_loop(Script(tests=tests))
+    loop.run()
+    assert [item["basis"] for item in loop.scenarios[0]["test"]["assertions"]] == ["literal"] * 3
+
+
+def test_reviewer_sees_context_and_fixtures(make_loop):
+    prompts = []
+
+    def review(prompt, schema, meta):
+        prompts.append(prompt)
+        return Script()("reviewer", "review", prompt, schema, meta)
+
+    loop, _ = make_loop(Script(review=review))
+    loop.run()
+    assert "Fixture files present in every fresh copy: sample.txt" in prompts[0]
+    assert "Writers use it to check the length" in prompts[0]
+
+
 def test_reviewer_rejection_leads_to_one_revision(make_loop):
     calls = {"review": 0}
 
