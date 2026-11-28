@@ -138,24 +138,29 @@ def form_problems(assertion: dict) -> list[str]:
     problems = []
     kind, arg = assertion["extract"]["kind"], assertion["extract"]["arg"]
     if kind == "line" and not re.fullmatch(r"-?[1-9]\d*", arg.strip()):
-        problems.append(f"extract line needs a non-zero line number as arg, got {arg!r}")
+        problems.append(
+            f"extract line arg must be the line number in digits, such as \"1\" for the first line or "
+            f"\"-1\" for the last. {arg!r} is not a line number, so this assertion cannot be read"
+        )
     elif kind == "regex":
         try:
             re.compile(arg)
         except re.error as error:
-            problems.append(f"extract regex arg is not a valid pattern: {error}")
+            problems.append(f"extract regex arg did not compile ({error}). The arg is the pattern itself")
         if not arg or len(arg) > PATTERN_LIMIT:
             problems.append(f"extract regex needs a pattern of 1 to {PATTERN_LIMIT} characters")
     elif kind in {"json_pointer", "json_count"} and arg and not arg.startswith("/"):
-        problems.append(f"extract {kind} arg must be '' or start with '/', got {arg!r}")
+        problems.append(
+            f"extract {kind} arg must be empty or a JSON pointer starting with /, such as /0/qty. Got {arg!r}"
+        )
     expected = assertion["expected"]
     if assertion["compare"] == "matches":
         try:
             re.compile(render(expected))
         except re.error as error:
-            problems.append(f"matches expects a valid regular expression: {error}")
+            problems.append(f"matches expected a regular expression, but {render(expected)!r} did not compile ({error})")
     elif assertion["compare"] == "type" and render(expected) not in TYPES:
-        problems.append(f"type expects one of {', '.join(TYPES)}, got {render(expected)!r}")
+        problems.append(f"type expected one of {', '.join(TYPES)}. Got {render(expected)!r}")
     return problems
 
 
@@ -178,5 +183,15 @@ def grounding_problems(assertion: dict, requirement: str) -> list[str]:
             problems.append(
                 f"expected value {render(assertion.get('expected'))!r} does not appear in the quote; "
                 "copy it from the contract or mark the assertion inferred"
+            )
+    elif (basis == "inferred" and assertion.get("compare") in {"equals", "contains", "not_contains"}
+          and isinstance(assertion.get("expected"), str)):
+        expected = normalize(assertion.get("expected"))
+        if expected and expected not in normalize(requirement):
+            problems.append(
+                f"expected value {assertion.get('expected')!r} appears nowhere in the requirement. "
+                "What the probe observed is evidence of how to run the product, not the expected value. "
+                "Use text the requirement states. Reserve inferred for a value the contract implies "
+                "without spelling it, such as an exit code."
             )
     return problems

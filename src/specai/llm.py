@@ -15,6 +15,16 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 LOCAL = build_opener(ProxyHandler({}))
 REASONING = {"planner": "off", "reviewer": "low"}
+CALL_TIMEOUT = 240
+
+
+def repetitive(text: str) -> bool:
+    """True when the tail of an answer is the same few characters over and over."""
+    tail = text[-240:]
+    if len(tail) < 80:
+        return False
+    piece = tail[:8]
+    return bool(piece.strip()) and tail.count(piece) >= 10
 
 
 class ModelError(RuntimeError):
@@ -41,6 +51,7 @@ class CallLog:
 class LlamaClient:
     def __init__(self, url, key, role, model_file, log: CallLog):
         self.url, self.key, self.role, self.model_file, self.log = url, key, role, model_file, log
+        self.progress = None
 
     def complete(self, phase, system, prompt, schema, max_tokens, meta=None) -> dict:
         body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
@@ -48,23 +59,37 @@ class LlamaClient:
                 "response_format": {"type": "json_schema", "json_schema": {"name": phase, "schema": schema}}}
         request = Request(self.url + "/v1/chat/completions", data=json.dumps(body).encode(),
                           headers={"Content-Type": "application/json", "Authorization": "Bearer " + self.key})
+        if self.progress:
+            self.progress(f"{self.role} is writing the {phase} answer")
         started = time.monotonic()
-        try:
-            with LOCAL.open(request, timeout=1200) as response:
-                result = json.load(response)
-        except (OSError, URLError, ValueError) as error:
-            raise ModelError(f"{self.role} call failed during {phase}: {error}") from error
+        result = None
+        last_error = None
+        for _ in range(2):
+            try:
+                with LOCAL.open(request, timeout=CALL_TIMEOUT) as response:
+                    result = json.load(response)
+                break
+            except (OSError, URLError, ValueError) as error:
+                last_error = error
+        if result is None:
+            raise ModelError(f"{self.role} call failed during {phase}: {last_error}") from last_error
         choice = result["choices"][0]
         content = choice["message"]["content"]
+        finish = choice.get("finish_reason")
         metrics = {"model_file": self.model_file, "seconds": round(time.monotonic() - started, 2),
-                   "usage": result.get("usage"), "finish_reason": choice.get("finish_reason")}
+                   "usage": result.get("usage"), "finish_reason": finish}
         self.log.save(self.role, phase, meta, body, content, metrics)
-        if choice.get("finish_reason") != "stop":
-            raise ModelError(f"{self.role} output ended with {choice.get('finish_reason')} during {phase}")
+        if finish != "stop":
+            detail = f"{self.role} output ended with {finish} during {phase}"
+            if finish == "length" and repetitive(content):
+                detail += ". The answer repeated the same tokens and never finished. Return one short complete answer."
+            elif finish == "length":
+                detail += ". The answer was cut off before it finished. Return one shorter complete answer."
+            raise ModelError(detail)
         try:
             return json.loads(content)
         except json.JSONDecodeError as error:
-            raise ModelError(f"{self.role} returned invalid JSON during {phase}") from error
+            raise ModelError(f"{self.role} returned invalid JSON during {phase}. Return one JSON object.") from error
 
 
 class LlamaModels:
@@ -79,6 +104,7 @@ class LlamaModels:
         self.context = context
         self.threads = threads or max(2, min(8, (os.cpu_count() or 4) // 2))
         self.log = CallLog(run_dir)
+        self.progress = None
 
     def describe(self) -> dict:
         try:
@@ -99,6 +125,8 @@ class LlamaModels:
             port = candidate.getsockname()[1]
         key = secrets.token_hex(24)
         url = f"http://127.0.0.1:{port}"
+        if self.progress:
+            self.progress(f"loading the {role} model")
         log_path = self.run_dir / f"server-{role}-{len(self.log.calls):03d}.log"
         command = [str(self.llama), "-m", str(weights), "--host", "127.0.0.1", "--port", str(port),
                    "--api-key", key, "-ngl", "0", "-t", str(self.threads), "-c", str(self.context),
@@ -123,7 +151,11 @@ class LlamaModels:
                     if time.monotonic() > deadline:
                         raise ModelError(f"The {role} model did not become ready. See {log_path}")
                     time.sleep(1)
-                yield LlamaClient(url, key, role, weights.name, self.log)
+                if self.progress:
+                    self.progress(f"{role} model is ready")
+                client = LlamaClient(url, key, role, weights.name, self.log)
+                client.progress = self.progress
+                yield client
             finally:
                 if process.poll() is None:
                     process.terminate()

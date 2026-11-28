@@ -14,6 +14,7 @@ from pathlib import Path
 from .agent import Loop
 from .contract import ContractError, load_contract
 from .evidence import Recorder
+from .history import Journal
 from .llm import LlamaModels, ModelError
 from .policy import Policy, PolicyError, Toolbox
 from .report import write_reports
@@ -32,6 +33,15 @@ def model_paths(args) -> dict:
                              f"or add it to {LOCAL_CONFIG.name}.")
         paths[name] = Path(value)
     return paths
+
+
+def database_path(args) -> Path:
+    if getattr(args, "db", None):
+        return Path(args.db)
+    if os.environ.get("SPECAI_DB"):
+        return Path(os.environ["SPECAI_DB"])
+    config = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8")) if LOCAL_CONFIG.is_file() else {}
+    return Path(config.get("database") or ROOT / "runs" / "specai.sqlite3")
 
 
 def variables(items) -> dict:
@@ -74,6 +84,22 @@ def build_results(loop, contract, policy, models, run_id, started, requirements)
     }
 
 
+def scenario_tally(scenarios) -> dict:
+    """Scenarios the review accepted. A draft that was refused is not part of the plan."""
+    accepted = [scenario for scenario in scenarios if scenario.get("review", {}).get("approved")]
+    return {"passed": sum(scenario.get("final", {}).get("status") == "PASS" for scenario in accepted),
+            "planned": len(accepted)}
+
+
+def run_status(results) -> str:
+    counts = results["counts"]
+    if results["qualified"]:
+        return "PASS"
+    if counts["FAIL"]:
+        return "FAIL"
+    return "INCONCLUSIVE"
+
+
 def run(args) -> int:
     contract = load_contract(args.contract)
     policy = Policy(contract.access, contract.path.parent, variables(args.var))
@@ -81,16 +107,33 @@ def run(args) -> int:
     run_dir = Path(args.out).resolve() if args.out else ROOT / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "contract.md").write_text(contract.text, encoding="utf-8")
-    paths = model_paths(args)
-    models = LlamaModels(paths["llama"], paths["planner"], paths["reviewer"], run_dir, context=args.context)
-    toolbox = Toolbox(policy, Recorder(run_dir))
-    started = datetime.now(UTC)
-    loop = Loop(contract, policy, toolbox, models)
-    requirements = loop.run()
-    results = build_results(loop, contract, policy, models, run_id, started, requirements)
-    report = write_reports(run_dir, results)
-    print(json.dumps({"run_id": run_id, "qualified": results["qualified"], "counts": results["counts"],
-                      "report": str(report)}, indent=2))
+    command = "specai run " + str(contract.path)
+    journal = Journal(database_path(args), contract.target, command, run_dir)
+    try:
+        paths = model_paths(args)
+        models = LlamaModels(paths["llama"], paths["planner"], paths["reviewer"], run_dir, context=args.context)
+        models.progress = journal.progress
+        toolbox = Toolbox(policy, Recorder(run_dir))
+        started = datetime.now(UTC)
+        loop = Loop(contract, policy, toolbox, models, trace=journal.trace)
+        requirements = loop.run()
+        for item in requirements:
+            journal.trace("decision", "verdict", f"{item['id']} {item['verdict']}", "", {"reasons": item["reasons"]})
+        results = build_results(loop, contract, policy, models, run_id, started, requirements)
+        results["dashboard_id"] = journal.id
+        report = write_reports(run_dir, results)
+        journal.finish(run_status(results), {"execution": {
+            "passed": results["counts"]["PASS"],
+            "scenarios": scenario_tally(loop.scenarios),
+        }, "counts": results["counts"], "report": str(report)})
+    except KeyboardInterrupt:
+        journal.finish("CANCELLED", error="interrupted")
+        raise
+    except Exception as error:
+        journal.finish("ERROR", error=str(error))
+        raise
+    print(json.dumps({"run_id": run_id, "dashboard_id": journal.id, "qualified": results["qualified"],
+                      "counts": results["counts"], "report": str(report)}, indent=2))
     return 0 if results["qualified"] else 1
 
 
@@ -123,6 +166,7 @@ def main(argv=None) -> int:
             command.add_argument("--planner")
             command.add_argument("--reviewer")
             command.add_argument("--context", type=int, default=16384)
+            command.add_argument("--db", type=Path, help="results database the dashboard reads")
     regenerate = commands.add_parser("report", help="regenerate report.html from results.json")
     regenerate.add_argument("run")
     args = parser.parse_args(argv)

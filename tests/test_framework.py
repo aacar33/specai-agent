@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from specai.assertions import evaluate, form_problems, grounding_problems
+from specai.llm import repetitive
 from specai.contract import ContractError, load_contract
 from specai.evidence import Recorder
 from specai.policy import Policy, PolicyError, ToolError, Toolbox
@@ -147,6 +148,11 @@ def test_form_check(kind, arg, compare, expected, bad):
     assert bool(form_problems(assertion)) is bad
 
 
+def test_repetitive_tail_is_recognised():
+    assert repetitive(('}, 1' * 80))
+    assert not repetitive('{"steps": [{"tool": "run_process"}]}')
+
+
 def test_grounding_check():
     requirement = 'Running count prints the line "words: 9" and exits with code 0.'
     good = {"quote": 'the line "words: 9"', "basis": "literal", "compare": "equals", "expected": "words: 9"}
@@ -157,3 +163,6 @@ def test_grounding_check():
     assert grounding_problems({**good, "compare": "contains", "expected": ""}, requirement)
     inferred = {"quote": "exits with code 0", "basis": "inferred", "compare": "matches", "expected": "\\d+"}
     assert grounding_problems(inferred, requirement) == []
+    assert grounding_problems({**inferred, "compare": "equals", "expected": 0}, requirement) == []
+    copied = {"quote": 'prints "hello"', "basis": "inferred", "compare": "equals", "expected": "goodbye"}
+    assert grounding_problems(copied, 'Running the program prints "hello".')

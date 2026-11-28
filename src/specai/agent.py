@@ -66,13 +66,37 @@ def stderr_log(message):
     print(message, file=sys.stderr, flush=True)
 
 
+def test_snapshot(test):
+    if not test:
+        return None
+    keys = ("step", "field", "extract", "compare", "expected", "clause", "quote", "basis")
+    return {"steps": test["steps"], "assertions": [{key: item[key] for key in keys} for item in test["assertions"]]}
+
+
+def describe_test(scenario, test):
+    checks = "; ".join(f"{item['clause']}: {item['field']} {item['compare']} {render(item['expected'])}"
+                       for item in test["assertions"])
+    return (f"{scenario['id']} for {scenario['requirement']}: {checks}",
+            {"requirement": scenario["requirement"], "scenario": scenario["id"], "title": scenario["title"],
+             "clauses": scenario["clauses"], "test": test_snapshot(test)})
+
+
+def correction_advice(error):
+    """A model-facing explanation, when the answer itself can be attempted again."""
+    text = str(error)
+    if any(part in text for part in ("repeated the same tokens", "cut off before", "invalid JSON")):
+        return text
+    return None
+
+
 class Loop:
-    def __init__(self, contract, policy, toolbox, models, log=stderr_log):
+    def __init__(self, contract, policy, toolbox, models, log=stderr_log, trace=None):
         self.contract = contract
         self.policy = policy
         self.toolbox = toolbox
         self.models = models
         self.log = log
+        self.trace = trace or (lambda *args: None)
         self.decisions: list[dict] = []
         self.timings: dict[str, float] = {}
         self.fields = sorted({field for tool in policy.tools for field in TOOL_FIELDS[tool]})
@@ -85,6 +109,7 @@ class Loop:
     def note(self, phase, message, **data):
         self.decisions.append({"phase": phase, "message": message, **data})
         self.log(f"[{phase}] {message}")
+        self.trace("decision", phase, message, "", data)
 
     def timed(self, name):
         loop = self
@@ -146,6 +171,19 @@ class Loop:
             lines.pop(0)
         return "\n".join(lines) or "(none)"
 
+    def probe_rows(self):
+        rows = []
+        for entry in self.probes:
+            row = {"tool": entry["tool"], "args": entry["args"]}
+            if entry.get("call"):
+                row["call"] = entry["call"]
+            if "error" in entry:
+                row["error"] = entry["error"]
+            elif "result" in entry:
+                row["observed"] = compact(entry["result"], 500)
+            rows.append(row)
+        return rows
+
     def requirement_text(self):
         return "\n".join(f"- {key}. {text}" for key, text in self.contract.requirements.items())
 
@@ -174,7 +212,8 @@ class Loop:
                 break
             action = decision["action"]
             if action["tool"] == "finish":
-                self.note("probe", f"Planner finished probing after {turn - 1} calls", reasoning=decision["reasoning"])
+                self.note("probe", f"Planner finished probing after {turn - 1} calls",
+                          reasoning=decision["reasoning"], calls=self.probe_rows())
                 break
             key = json.dumps(action, sort_keys=True)
             entry = {"tool": action["tool"], "args": action["args"], "reasoning": decision["reasoning"]}
@@ -187,10 +226,16 @@ class Loop:
                 except ToolError as error:
                     entry["error"] = str(error)
             self.probes.append(entry)
-            self.log(f"[probe] {action['tool']} {compact(action['args'], 160)}"
-                     + (f" -> error: {entry['error']}" if "error" in entry else ""))
+            observed = entry.get("error") or compact(entry.get("result"), 500)
+            detail = f"{action['tool']} {compact(action['args'], 160)}"
+            if "error" in entry:
+                detail += f" -> error: {entry['error']}"
+            self.log(f"[probe] {detail}")
+            self.trace("decision", "probe", detail, "", {"tool": action["tool"], "args": action["args"],
+                                                         "observed": observed})
         else:
-            self.note("probe", f"Probe budget of {budget} calls used")
+            self.note("probe", f"Probe budget of {budget} calls used", calls=self.probe_rows(),
+                      reasoning="The probe budget was used before the planner finished.")
 
     # Phase 2: interface description
 
@@ -206,19 +251,32 @@ class Loop:
             "unknowns": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 300}},
         })
         prompt = (
-            "Using only the recorded observations, describe how to operate this product and where each kind "
-            "of outcome can be observed. List anything the requirements mention that you could not observe "
-            "as an unknown.\n\n"
-            f"Requirements:\n{self.requirement_text()}\n\nTools:\n{self.tool_help()}\n\n"
+            "The contract says what this product is supposed to do. From the recorded observations, describe "
+            "how to operate it and where each kind of outcome can be observed. Describe only what the "
+            "observations show. List anything the requirements mention that you could not observe as an unknown.\n\n"
+            f"Contract:\n{self.contract.context}\n\nTools:\n{self.tool_help()}\n\n"
             f"Observations:\n{self.observations()}"
         )
-        try:
-            self.interface = self.client_call(client, "interface", prompt, schema, 1200)
-            self.note("interface", f"Described {len(self.interface['operations'])} operations",
+        error = None
+        for attempt in range(2):
+            try:
+                self.interface = self.client_call(client, "interface", prompt, schema, 1200)
+            except MODEL_FAILURES as caught:
+                error = caught
+                advice = correction_advice(caught)
+                if advice is None or attempt == 1:
+                    break
+                prompt += "\n\nYour previous answer could not be used. " + advice
+                self.note("interface", "Interface answer could not be used; asking again", error=str(caught))
+                continue
+            operations = self.interface["operations"]
+            described = "; ".join(f"{item['name']} ({item['tool']}): {item['how']}" for item in operations)
+            self.note("interface", f"Interface: {described}",
+                      summary=self.interface["summary"], operations=operations,
                       unknowns=self.interface["unknowns"])
-        except MODEL_FAILURES as error:
-            self.interface = {"summary": "", "operations": [], "unknowns": [f"Interface description failed: {error}"]}
-            self.note("interface", "Interface description failed", error=str(error))
+            return
+        self.interface = {"summary": "", "operations": [], "unknowns": [f"Interface description failed: {error}"]}
+        self.note("interface", "Interface description failed", error=str(error))
 
     # Phase 3: plan
 
@@ -267,7 +325,13 @@ class Loop:
         for problem in problems:
             key = problem.split(" ", 1)[0]
             self.plan_gaps.setdefault(key if key in self.contract.requirements else "plan", []).append(problem)
-        self.note("plan", f"Planned {len(self.clauses)} clauses and {len(self.scenarios)} scenarios",
+        clause_text = "; ".join(f"{clause['id']} of {clause['requirement']}: {clause['quote']}" for clause in self.clauses)
+        scenario_text = "; ".join(f"{scenario['id']} tests {scenario['requirement']} ({scenario['title']})"
+                                  for scenario in self.scenarios)
+        self.note("plan", f"Clauses: {clause_text}. Scenarios: {scenario_text}",
+                  clauses=list(self.clauses),
+                  scenarios=[{key: scenario[key] for key in ("id", "requirement", "title", "kind", "situation", "clauses")}
+                             for scenario in self.scenarios],
                   remaining_problems=problems)
 
     def accept_plan(self, raw):
@@ -363,12 +427,18 @@ class Loop:
         }
         prompt = (
             "Write one test for the scenario below.\n\n" + TEST_RULES + "\n\nTools:\n" + self.tool_help()
+            + "\n\nContract:\n" + self.contract.context
             + "\n\nContext:\n" + json.dumps(context, ensure_ascii=False)
-            + "\n\nRecorded probe observations:\n" + self.observations(limit=5000, per_call=800) + extra
+            + "\n\nRecorded probe observations, for how to operate the product only:\n"
+            + self.observations(limit=5000, per_call=800) + extra
         )
         if feedback:
-            prompt += ("\n\nA previous draft was rejected. Fix every problem below and return a complete test.\n"
-                       + json.dumps({"problems": feedback, "previous": previous}, ensure_ascii=False))
+            shown = {"problems": feedback}
+            if previous is not None:
+                shown["previous"] = previous
+            prompt += ("\n\nThe previous answer could not be used. Correct the decisions named below and return "
+                       "one complete test. Leave sound parts in place. Expected values still come from the contract.\n"
+                       + json.dumps(shown, ensure_ascii=False))
         test = self.client_call(client, phase, prompt, self.test_schema(scenario), 1800, {"scenario": scenario["id"]})
         for assertion in test["assertions"]:
             value = normalize(render(assertion["expected"]))
@@ -379,19 +449,37 @@ class Loop:
 
     def generate_tests(self, client):
         for scenario in self.scenarios:
-            try:
-                test, problems = self.write_test(client, scenario)
-                if problems:
-                    self.note("test", f"{scenario['id']} failed grounding checks; retrying", problems=problems)
-                    test, problems = self.write_test(client, scenario, phase="test-retry",
-                                                     feedback=problems, previous=test)
-            except MODEL_FAILURES as error:
-                scenario["generation_error"] = str(error)
-                self.note("test", f"{scenario['id']} test generation failed", error=str(error))
+            feedback = previous = None
+            phase = "test"
+            test = None
+            problems = []
+            for attempt in range(3):
+                try:
+                    test, problems = self.write_test(client, scenario, phase=phase,
+                                                     feedback=feedback, previous=previous)
+                except MODEL_FAILURES as error:
+                    advice = correction_advice(error)
+                    if advice is None or attempt == 2:
+                        scenario["generation_error"] = str(error)
+                        self.note("test", f"{scenario['id']} test generation failed", error=str(error))
+                        break
+                    feedback, previous = [advice], None
+                    self.note("test", f"{scenario['id']} answer could not be used; asking for a correction",
+                              error=str(error))
+                else:
+                    if not problems or attempt == 2:
+                        break
+                    feedback, previous = problems, test
+                    self.note("test", f"{scenario['id']} cannot be run as written; asking for a correction",
+                              problems=problems)
+                phase = "test-retry"
+            if "generation_error" in scenario:
                 continue
             scenario["test"], scenario["grounding_problems"] = test, problems
-            self.note("test", f"{scenario['id']} test written" + (" with unresolved grounding problems" if problems else ""),
-                      problems=problems)
+            message, detail = describe_test(scenario, test)
+            if problems:
+                message += " (cannot be run yet)"
+            self.note("test", message, problems=problems, **detail)
 
     # Phase 5: review
 
@@ -540,6 +628,7 @@ class Loop:
         if drafted:
             with self.timed("reviewer"), self.models.session("reviewer") as reviewer:
                 self.review_all(reviewer, drafted)
+                self.execute_and_triage(reviewer)
         rejected = [scenario for scenario in drafted if not scenario["review"]["approved"]]
         if rejected:
             with self.timed("planner"), self.models.session("planner") as planner:
@@ -557,21 +646,9 @@ class Loop:
             if revised:
                 with self.timed("reviewer"), self.models.session("reviewer") as reviewer:
                     self.review_all(reviewer, revised, phase="re-review")
-
-        approved = [scenario for scenario in drafted if scenario["review"]["approved"]]
-        with self.timed("execution"):
-            for scenario in approved:
-                scenario["execution"] = self.execute(scenario, scenario["test"])
-                self.note("execute", f"{scenario['id']} {scenario['execution']['status']}",
-                          error=scenario["execution"]["error"])
-        failing = [scenario for scenario in approved if scenario["execution"]["status"] != "PASS"]
-        if failing:
-            with self.timed("reviewer"), self.models.session("reviewer") as reviewer:
-                for scenario in failing:
-                    scenario["triage"] = self.triage(reviewer, scenario, scenario["test"], scenario["execution"])
-                    self.note("triage", f"{scenario['id']}: {scenario['triage']['category']}",
-                              reason=scenario["triage"]["reason"])
-        to_repair = [scenario for scenario in failing if scenario["triage"]["category"] == "test_error"]
+                    self.execute_and_triage(reviewer)
+        to_repair = [scenario for scenario in self.scenarios
+                     if scenario.get("triage", {}).get("category") == "test_error"]
         if to_repair:
             with self.timed("planner"), self.models.session("planner") as planner:
                 for scenario in to_repair:
@@ -596,23 +673,51 @@ class Loop:
                         self.note("repair-review", f"{scenario['id']} repair "
                                   + ("approved" if scenario["repair"]["review"]["approved"] else "rejected"),
                                   feedback=scenario["repair"]["review"]["feedback"])
-                rerun = [scenario for scenario in candidates if scenario["repair"]["review"]["approved"]]
-                with self.timed("execution"):
-                    for scenario in rerun:
-                        scenario["repair"]["execution"] = self.execute(scenario, scenario["repair"]["test"],
-                                                                       phase="repair-execute")
-                        self.note("repair-execute", f"{scenario['id']} {scenario['repair']['execution']['status']}")
-                still = [scenario for scenario in rerun if scenario["repair"]["execution"]["status"] != "PASS"]
-                if still:
-                    with self.timed("reviewer"), self.models.session("reviewer") as reviewer:
-                        for scenario in still:
-                            scenario["repair"]["triage"] = self.triage(
-                                reviewer, scenario, scenario["repair"]["test"], scenario["repair"]["execution"],
-                                "repair-triage")
-                            self.note("repair-triage", f"{scenario['id']}: {scenario['repair']['triage']['category']}")
+                    rerun = [scenario for scenario in candidates if scenario["repair"]["review"]["approved"]]
+                    with self.timed("execution"):
+                        for scenario in rerun:
+                            scenario["repair"]["execution"] = self.execute(scenario, scenario["repair"]["test"],
+                                                                           phase="repair-execute")
+                            self.note("repair-execute", f"{scenario['id']} {scenario['repair']['execution']['status']}")
+                    still = [scenario for scenario in rerun if scenario["repair"]["execution"]["status"] != "PASS"]
+                    for scenario in still:
+                        scenario["repair"]["triage"] = self.triage(
+                            reviewer, scenario, scenario["repair"]["test"], scenario["repair"]["execution"],
+                            "repair-triage")
+                        self.note("repair-triage", f"{scenario['id']}: {scenario['repair']['triage']['category']}")
         for scenario in self.scenarios:
             scenario["final"] = final_state(scenario)
+            detail = {"requirement": scenario["requirement"], "title": scenario["title"],
+                      "status": scenario["final"]["status"], "reason": scenario["final"].get("reason", ""),
+                      "clauses": scenario["clauses"], "test": test_snapshot(scenario.get("test"))}
+            execution = (scenario.get("repair") or {}).get("execution") or scenario.get("execution")
+            if execution:
+                detail["results"] = [{key: item.get(key) for key in
+                                      ("number", "clause", "quote", "field", "compare", "expected", "actual", "passed", "error")}
+                                     for item in execution["assertions"]]
+            if not scenario.get("opened"):
+                self.trace("case_start", "execute", scenario["title"], scenario["id"], detail)
+            self.trace("case_end", "execute", f"{scenario['id']} {scenario['final']['status']}",
+                       scenario["id"], detail)
         return self.verdicts()
+
+    def execute_and_triage(self, reviewer):
+        approved = [scenario for scenario in self.scenarios
+                    if scenario.get("review", {}).get("approved") and "execution" not in scenario]
+        with self.timed("execution"):
+            for scenario in approved:
+                self.trace("case_start", "execute", scenario["title"], scenario["id"],
+                           {"requirement": scenario["requirement"]})
+                scenario["opened"] = True
+                scenario["execution"] = self.execute(scenario, scenario["test"])
+                self.note("execute", f"{scenario['id']} {scenario['execution']['status']}",
+                          error=scenario["execution"]["error"])
+        for scenario in approved:
+            if scenario["execution"]["status"] == "PASS":
+                continue
+            scenario["triage"] = self.triage(reviewer, scenario, scenario["test"], scenario["execution"])
+            self.note("triage", f"{scenario['id']}: {scenario['triage']['category']}",
+                      reason=scenario["triage"]["reason"])
 
     def verdicts(self):
         requirements = []

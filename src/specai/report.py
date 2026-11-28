@@ -37,11 +37,45 @@ def _assertions(rows) -> str:
             f"<th>Observed</th><th>Result</th></tr></thead><tbody>{body}</tbody></table>")
 
 
+def _draft(test) -> str:
+    if not test:
+        return ""
+    steps = "".join(f"<li><code>{_e(step['tool'])}</code> <code>{_e(step['args'])}</code></li>" for step in test["steps"])
+    rows = [{**assertion, "number": index, "actual": None, "error": None, "passed": None}
+            for index, assertion in enumerate(test["assertions"], 1)]
+    body = "".join(
+        "<tr>"
+        f"<td>{row['number']}</td><td>{_e(row['clause'])}</td><td>{_e(row['quote'])}</td>"
+        f"<td>step {row['step']} · {_e(row['field'])} · {_e(row['extract']['kind'])} {_e(row['extract']['arg'])}</td>"
+        f"<td>{_e(row['compare'])}</td><td><code>{_e(row['expected'])}</code> <small>({_e(row['basis'])})</small></td>"
+        "</tr>" for row in rows
+    )
+    table = ("<table><thead><tr><th>#</th><th>Clause</th><th>Contract quote</th><th>Reads</th><th>Compare</th>"
+             f"<th>Expected</th></tr></thead><tbody>{body}</tbody></table>")
+    return f"<p><b>Generated test</b></p><ol>{steps}</ol>{table}"
+
+
+def _plan(results) -> str:
+    scenarios = {}
+    for scenario in results["scenarios"]:
+        for clause_id in scenario["clauses"]:
+            scenarios.setdefault(clause_id, []).append(f"{scenario['id']} {scenario['title']}")
+    rows = "".join(
+        f"<tr><td>{_e(item['id'])}</td><td>{_e(clause['id'])}</td><td>{_e(clause['quote'])}</td>"
+        f"<td>{_e('; '.join(scenarios.get(clause['id'], [])))}</td></tr>"
+        for item in results["requirements"] for clause in item["clauses"]
+    )
+    if not rows:
+        return "<p>No clauses were planned.</p>"
+    return ("<table><thead><tr><th>Requirement</th><th>Clause</th><th>Quote</th><th>Scenarios</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>")
+
+
 def _scenario(scenario) -> str:
     final = scenario["final"]
     parts = [f'<details class="scenario"><summary>{_badge(final["status"])} <b>{_e(scenario["id"])}</b> '
-             f'{_e(scenario["title"])} <small>({_e(scenario["kind"])})</small></summary>',
-             f"<p>{_e(scenario['situation'])}</p>"]
+             f'{_e(scenario["requirement"])} · {_e(scenario["title"])} <small>({_e(scenario["kind"])})</small></summary>',
+             f"<p>{_e(scenario['situation'])}</p>", _draft(scenario.get("test"))]
     review = scenario.get("review")
     if review:
         parts.append(f"<p><b>Review:</b> {'approved' if review['approved'] else 'rejected'} "
@@ -111,6 +145,7 @@ code {{ overflow-wrap: anywhere; }}
 <h2>Requirements</h2>
 <table><thead><tr><th>ID</th><th>Verdict</th><th>Requirement and clauses</th><th>Reasons</th></tr></thead>
 <tbody>{rows}</tbody></table>
+<h2>Plan</h2>{_plan(results)}
 <h2>Scenarios</h2>{scenarios or '<p>No scenarios were planned.</p>'}
 <h2>Discovered interface</h2><p>{_e(interface.get('summary', ''))}</p><ul>{operations}</ul>
 {('<p><b>Unknowns</b></p>' + _list(interface.get('unknowns', []))) if interface.get('unknowns') else ''}
