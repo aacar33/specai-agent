@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from html import escape
 from pathlib import Path
 
@@ -159,14 +160,53 @@ def outcome(scenario) -> str:
     return VERDICT_WORD.get(status, status or "No result.")
 
 
-def scenario_description(scenario) -> str:
+def refusal_sentence(reason: str) -> str:
+    """Why a draft was refused, in one sentence."""
+    raw = " ".join(str(reason or "").split())
+    quoted = re.search(r"expected value ['\"](.+?)['\"] appears nowhere", raw)
+    if quoted:
+        return f"It expected {quoted.group(1)}, and the requirement does not state that text."
+    if "final line break" in raw:
+        return "The expected text was the converted fixture apart from its final line break."
+    if "is not a line number" in raw:
+        return "A line to read was not given as a line number, so the draft could not be read."
+    if "quote must be an exact" in raw:
+        return "A quote in the draft is not a continuous span of the requirement."
+    if not raw or raw == "no test was produced":
+        return "No usable test was produced."
+    return _first_sentence(raw)
+
+
+def _names(ids) -> str:
+    if len(ids) == 1:
+        return ids[0]
+    return ", ".join(ids[:-1]) + " and " + ids[-1]
+
+
+def not_run_explanation(scenario, scenarios=()) -> str:
+    """Why a refused draft did not run, and whether the requirement was still tested."""
+    specific = refusal_sentence(_final(scenario).get("reason") or "")
+    own = [item for item in scenarios or []
+           if item.get("requirement") == scenario.get("requirement") and item.get("id") != scenario.get("id")]
+    passed = [item["id"] for item in own if _final(item).get("status") == "PASS"]
+    ran = [item["id"] for item in own if _final(item).get("status") in {"FAIL", "ERROR"}]
+    if passed:
+        verb = "was" if len(passed) == 1 else "were"
+        cover = f"{_names(passed)} {verb} accepted and passed, so this requirement was still tested."
+    elif ran:
+        cover = f"{_names(ran)} ran for this requirement and recorded its own result."
+    else:
+        cover = "No draft for this requirement was accepted, so the requirement was not tested."
+    return ("Not run. The draft was refused, so it never became part of the plan. "
+            f"{specific} {cover}")
+
+
+def scenario_description(scenario, scenarios=()) -> str:
     """One or two sentences for a dashboard row."""
     title = scenario.get("title") or scenario.get("id") or "Test"
-    text = outcome(scenario)
     if _final(scenario).get("status") == "NOT_RUN":
-        why = plain_problem(_final(scenario).get("reason") or "")
-        return f"{title}. Not run. {why}"
-    return f"{title}. {text}"
+        return f"{title}. {not_run_explanation(scenario, scenarios)}"
+    return f"{title}. {outcome(scenario)}"
 
 
 def requirement_lead(item, scenarios) -> str:
@@ -245,79 +285,6 @@ def _counts_phrase(counts) -> str:
     if len(parts) == 1:
         return parts[0]
     return ", ".join(parts[:-1]) + ", and " + parts[-1]
-
-
-def pass_rate_sentence(passed: int, ran: int) -> str:
-    if ran == 0:
-        return "No test ran."
-    if passed == ran:
-        return f"All {ran} test{'s' if ran != 1 else ''} that ran passed."
-    if passed == 0:
-        return f"Of the {ran} test{'s' if ran != 1 else ''} that ran, none passed."
-    percent = round(100 * passed / ran)
-    return f"{passed} of {ran} that ran passed ({percent}%)."
-
-
-def _did(scenario) -> str:
-    repair = (scenario.get("repair") or {}).get("execution") or {}
-    execution = scenario.get("execution") or {}
-    steps = (repair or execution).get("steps") or (scenario.get("test") or {}).get("steps") or []
-    phrases = [action(step).rstrip(".") for step in steps[:2]]
-    return " ".join(phrases)
-
-
-def _note(scenario) -> str:
-    final = _final(scenario)
-    if final.get("status") == "NOT_RUN":
-        why = plain_problem(final.get("reason") or "")
-        if why and why != "No reason was recorded.":
-            return f"Not run. {why}"
-        return "Not run."
-    return outcome(scenario)
-
-
-def results_summary(scenarios, *, link: bool = True) -> str:
-    """A tally and one row per test, so pass, fail, and not-run are visible together."""
-    scenarios = list(scenarios or [])
-    if not scenarios:
-        return "<h2>Results</h2><p>No tests were written.</p>"
-    statuses = [_final(scenario).get("status") for scenario in scenarios]
-    passed = statuses.count("PASS")
-    failed = statuses.count("FAIL")
-    skipped = statuses.count("NOT_RUN")
-    errored = statuses.count("ERROR")
-    ran = passed + failed + errored
-    test_word = "test" if len(scenarios) == 1 else "tests"
-    chips = [
-        f"<span><b>{len(scenarios)}</b> {test_word}</span>",
-        f"<span class='pass'><b>{passed}</b> passed</span>",
-        f"<span class='fail'><b>{failed}</b> failed</span>",
-        f"<span class='warn'><b>{skipped}</b> did not run</span>",
-    ]
-    if errored:
-        chips.append(f"<span class='fail'><b>{errored}</b> stopped</span>")
-    chips.append(f"<span>{_e(pass_rate_sentence(passed, ran))}</span>")
-    rank = {"FAIL": 0, "ERROR": 1, "PASS": 2, "NOT_RUN": 3}
-    ordered = sorted(enumerate(scenarios), key=lambda pair: (rank.get(_final(pair[1]).get("status"), 4), pair[0]))
-    rows = []
-    for _index, scenario in ordered:
-        status = _final(scenario).get("status")
-        ident = scenario.get("id") or ""
-        title = scenario.get("title") or ""
-        name = f"<a href='#{_e(ident)}'>{_e(ident)}</a>" if ident and link else _e(ident)
-        if title:
-            name += f"<div class='meta'>{_e(title)}</div>"
-        rows.append("<tr>"
-                    f"<td>{_badge(status)}</td>"
-                    f"<td>{name}</td>"
-                    f"<td>{_e(scenario.get('requirement') or '')}</td>"
-                    f"<td>{_e(_did(scenario))}</td>"
-                    f"<td>{_e(_note(scenario))}</td></tr>")
-    return ("<h2>Results</h2>"
-            f"<div class='tally'>{''.join(chips)}</div>"
-            "<table><thead><tr><th>Result</th><th>Test</th><th>Requirement</th>"
-            "<th>What it did</th><th>Outcome</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table>")
 
 
 def _headline(results) -> str:
@@ -540,29 +507,29 @@ def render_html(results: dict) -> str:
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{_e(results.get('target'))} · {_e(results.get('run_id'))}</title>
 <style>
-body {{ font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 980px; color: #1f2328; background: #fff; color-scheme: light; padding: 0 1rem; }}
+:root {{ color-scheme: dark; --bg:#101319; --panel:#181d26; --line:#2f3849; --ink:#eff3fb; --dim:#a3b0c4; --blue:#a1bcff; --pass:#a1ebc3; --fail:#ffb3b9; --warn:#f9d192; }}
+body {{ font: 16px/1.5 "Segoe UI",system-ui,sans-serif; margin: 2rem auto; max-width: 980px; color: var(--ink); background: radial-gradient(ellipse at top right,#1b2333 0%,var(--bg) 54%) fixed; padding: 0 1rem 3rem; }}
 h1 {{ margin-bottom: .2rem; }}
+h2 {{ margin-top: 1.8rem; }}
 .lead {{ font-size: 1.15rem; }}
-.meta {{ color: #57606a; }}
-article.requirement {{ border: 1px solid #d0d7de; border-radius: 8px; padding: .8rem 1rem; margin: .8rem 0; }}
+.meta, td .meta {{ color: var(--dim); }}
+a {{ color: var(--blue); }}
+article.requirement {{ border: 1px solid var(--line); border-radius: 14px; padding: .8rem 1rem; margin: .8rem 0; background: var(--panel); }}
 table {{ border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }}
-th, td {{ border: 1px solid #d0d7de; padding: .4rem .5rem; text-align: left; vertical-align: top; }}
-th {{ background: #f6f8fa; }}
-.badge {{ display: inline-block; padding: 0 .45rem; border-radius: 1rem; font-weight: 600; font-size: 12px; background: #eaeef2; }}
-.pass {{ background: #dafbe1; color: #116329; }} .fail {{ background: #ffebe9; color: #a40e26; }}
-.warn {{ background: #fff8c5; color: #7d4e00; }}
-.tally {{ display: flex; flex-wrap: wrap; gap: .5rem; margin: .4rem 0 1rem; }}
-.tally span {{ background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 8px; padding: .35rem .7rem; }}
-.tally .pass {{ border-color: #aceebb; }} .tally .fail {{ border-color: #ffcecb; }} .tally .warn {{ border-color: #f8e3a1; }}
-td .meta {{ color: #57606a; font-size: 13px; }}
-.hit {{ color: #116329; }} .miss {{ color: #a40e26; }}
-code {{ overflow-wrap: anywhere; }}
+th, td {{ border-bottom: 1px solid var(--line); padding: .45rem .5rem; text-align: left; vertical-align: top; }}
+th {{ color: var(--dim); font-weight: 650; }}
+.badge {{ display: inline-block; padding: 0 .45rem; border-radius: 20px; font-weight: 700; font-size: 12px; background: #2a3141; color: var(--dim); border: 1px solid #404b61; }}
+.badge.pass {{ color: var(--pass); background: #20362e; border-color: #355a4b; }}
+.badge.fail {{ color: var(--fail); background: #3c262e; border-color: #603944; }}
+.badge.warn {{ color: var(--warn); background: #3b3020; border-color: #5e4c31; }}
+.hit {{ color: var(--pass); }} .miss {{ color: var(--fail); }}
+code {{ overflow-wrap: anywhere; background: #111722; border: 1px solid var(--line); border-radius: 7px; padding: 0 .25rem; }}
+details summary {{ cursor: pointer; }}
 </style></head><body>
 <h1>{_e(results.get('target'))}</h1>
 <p class="lead">{_e(_headline(results))}</p>
 <p class="meta">Run <code>{_e(results.get('run_id'))}</code> · {_e(results.get('started_at'))} · {_e(_duration(results.get('seconds')))}
 · contract <code>{_e(contract.get('path'))}</code></p>
-{results_summary(scenarios)}
 <h2>Requirements</h2>
 {requirements or '<p>No requirements were recorded.</p>'}
 <h2>Plan</h2>

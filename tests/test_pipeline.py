@@ -462,10 +462,8 @@ def test_report_says_what_ran_and_what_did_not():
     assert "not a continuous span of the requirement" in html
     assert "No test was accepted" in html
     assert "Count the sample" in html
-    assert "Results" in html
-    assert ">1</b> failed" in html and ">1</b> did not run" in html
-    assert "Of the 1 test that ran, none passed." in html
-    assert "href='#WT-01-S1'" in html and "href='#WT-02-S1'" in html
+    assert "color-scheme: dark" in html
+    assert "<h2>Results</h2>" not in html
 
 
 def test_run_log_is_stages_not_raw_records():
@@ -484,7 +482,8 @@ def test_run_log_is_stages_not_raw_records():
               "expected": "words: 9", "actual": "words: 7", "passed": False}]}},
     ]
     html = render_log(events)
-    assert "Results" in html and ">1</b> failed" in html and "none passed" in html
+    assert "color-scheme: dark" in html
+    assert "<h2>Results</h2>" not in html
     assert "Probe" in html and "Review" in html and "Running tests" in html
     assert "words: 7" in html and "Refused" in html and "Failed" in html
     assert '"args"' not in html and "stdin_fixture" not in html

@@ -792,7 +792,7 @@ class Loop:
             scenario["final"] = final_state(scenario)
             detail = {"requirement": scenario["requirement"], "title": scenario["title"],
                       "status": scenario["final"]["status"], "reason": scenario["final"].get("reason", ""),
-                      "description": scenario_description(scenario),
+                      "description": scenario_description(scenario, self.scenarios),
                       "clauses": scenario["clauses"], "test": test_snapshot(scenario.get("test"))}
             execution = (scenario.get("repair") or {}).get("execution") or scenario.get("execution")
             if execution:
@@ -801,7 +801,7 @@ class Loop:
                                      for item in execution["assertions"]]
             if not scenario.get("opened"):
                 self.trace("case_start", "execute", scenario["title"], scenario["id"], detail)
-            self.trace("case_end", "execute", scenario_description(scenario), scenario["id"], detail)
+            self.trace("case_end", "execute", scenario_description(scenario, self.scenarios), scenario["id"], detail)
         return self.verdicts()
 
     def execute_and_triage(self, reviewer):

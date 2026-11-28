@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from specai.agent import quote_value, review_decision
+from specai.report import not_run_explanation
 from specai.assertions import evaluate, form_problems, grounding_problems
 from specai.llm import repetitive
 from specai.contract import ContractError, load_contract
@@ -163,6 +164,20 @@ def test_quoted_value_is_checked_literally():
              "quote": "exits with code 0", "extract": {"kind": "whole", "arg": ""}}
     quote_value(regex)
     assert regex["compare"] == "matches" and regex["basis"] == "inferred"
+
+
+def test_refused_draft_explains_that_the_requirement_was_still_tested():
+    reason = ("Assertion 2: expected value 'THE LAZY DOG' appears nowhere in the requirement. "
+              "What the probe observed is evidence of how to run the product, not the expected value.")
+    skipped = {"id": "WT-02-S2", "requirement": "WT-02", "final": {"status": "NOT_RUN", "reason": reason}}
+    passed = {"id": "WT-02-S1", "requirement": "WT-02", "final": {"status": "PASS"}}
+    text = not_run_explanation(skipped, [passed, skipped])
+    assert "never became part of the plan" in text
+    assert "THE LAZY DOG" in text
+    assert "WT-02-S1 was accepted and passed" in text
+    assert "still tested" in text
+    alone = not_run_explanation(skipped, [skipped])
+    assert "was not tested" in alone
 
 
 def test_quoted_pattern_does_not_refuse_a_proved_test():
