@@ -7,13 +7,27 @@ import re
 from html import escape
 from pathlib import Path
 
-VERDICT_WORD = {"PASS": "Passed", "FAIL": "Failed", "INCONCLUSIVE": "Not decided", "ERROR": "Error",
-                "NOT_RUN": "Not run"}
+VERDICT_WORD = {
+    "PASS": "Passed",
+    "FAIL": "Failed",
+    "INCONCLUSIVE": "Not decided",
+    "ERROR": "Error",
+    "NOT_RUN": "Not run",
+}
 VERDICT_CLASS = {"PASS": "pass", "FAIL": "fail", "INCONCLUSIVE": "warn", "ERROR": "fail", "NOT_RUN": "warn"}
-FIELDS = {"stdout": "standard output", "stderr": "standard error", "exit_code": "the exit code",
-          "content": "the file contents"}
-VERBS = {"equals": "equal", "contains": "contain", "not_contains": "not contain", "matches": "match",
-         "type": "have type"}
+FIELDS = {
+    "stdout": "standard output",
+    "stderr": "standard error",
+    "exit_code": "the exit code",
+    "content": "the file contents",
+}
+VERBS = {
+    "equals": "equal",
+    "contains": "contain",
+    "not_contains": "not contain",
+    "matches": "match",
+    "type": "have type",
+}
 
 
 def _e(value) -> str:
@@ -32,7 +46,7 @@ def _first_sentence(text: str, limit: int = 360) -> str:
     for mark in (". ", "? ", "! "):
         index = text.find(mark)
         if 20 <= index <= limit:
-            return text[:index + 1]
+            return text[: index + 1]
     if len(text) <= limit:
         return text
     return text[:limit].rsplit(" ", 1)[0] + "…"
@@ -106,21 +120,17 @@ def action(step) -> str:
     args = step.get("args") or {}
     if not isinstance(args, dict):
         return f"Call {tool}."
-    if tool == "run_process":
-        command = args.get("args") or []
-        rendered = " ".join(str(part) for part in command) if isinstance(command, list) else str(command)
-        extra = f", with input from {args['stdin_fixture']}" if args.get("stdin_fixture") else ""
-        return f"Run the product as {rendered}{extra}."
+    if tool == "run_shell":
+        command = args.get("command") or ""
+        return f"Run `{command}` in the workspace."
+    if tool == "write_file":
+        return f"Write {args.get('path')}."
     if tool == "read_file":
         return f"Read {args.get('path')}."
     if tool == "list_files":
         path = args.get("path") or "."
-        where = "the working directory" if path in {".", ""} else str(path)
+        where = "the workspace" if path in {".", ""} else str(path)
         return f"List the files in {where}."
-    if tool == "http_request":
-        return f"Send {args.get('method') or 'GET'} {args.get('url')}."
-    if tool == "sqlite_query":
-        return f"Query {args.get('sql')}."
     return f"Call {tool}."
 
 
@@ -146,8 +156,10 @@ def outcome(scenario) -> str:
     if status == "FAIL" and final.get("category") == "product_defect":
         missed = next((item for item in final.get("assertions") or [] if item.get("passed") is False), None)
         if missed:
-            return (f"Failed. {read_phrase(missed).capitalize()} was {format_value(missed.get('actual'))}; "
-                    f"the contract requires {format_value(missed.get('expected'))}. This is a product defect.")
+            return (
+                f"Failed. {read_phrase(missed).capitalize()} was {format_value(missed.get('actual'))}; "
+                f"the contract requires {format_value(missed.get('expected'))}. This is a product defect."
+            )
         return "Failed. Classified as a product defect."
     if status == "FAIL" and final.get("category") == "test_error":
         return "Failed because of a mistake in the test."
@@ -186,8 +198,11 @@ def _names(ids) -> str:
 def not_run_explanation(scenario, scenarios=()) -> str:
     """Why a refused draft did not run, and whether the requirement was still tested."""
     specific = refusal_sentence(_final(scenario).get("reason") or "")
-    own = [item for item in scenarios or []
-           if item.get("requirement") == scenario.get("requirement") and item.get("id") != scenario.get("id")]
+    own = [
+        item
+        for item in scenarios or []
+        if item.get("requirement") == scenario.get("requirement") and item.get("id") != scenario.get("id")
+    ]
     passed = [item["id"] for item in own if _final(item).get("status") == "PASS"]
     ran = [item["id"] for item in own if _final(item).get("status") in {"FAIL", "ERROR"}]
     if passed:
@@ -197,8 +212,7 @@ def not_run_explanation(scenario, scenarios=()) -> str:
         cover = f"{_names(ran)} ran for this requirement and recorded its own result."
     else:
         cover = "No draft for this requirement was accepted, so the requirement was not tested."
-    return ("Not run. The draft was refused, so it never became part of the plan. "
-            f"{specific} {cover}")
+    return f"Not run. The draft was refused, so it never became part of the plan. {specific} {cover}"
 
 
 def scenario_description(scenario, scenarios=()) -> str:
@@ -253,16 +267,21 @@ def _clause_lines(item, scenarios) -> list[str]:
     own = _owned(item.get("id"), scenarios)
     for clause in item.get("clauses") or []:
         quote = clause.get("quote") or clause.get("id")
-        checks = [(scenario, assertion) for scenario in own
-                  for assertion in _final(scenario).get("assertions") or []
-                  if assertion.get("clause") == clause.get("id")]
+        checks = [
+            (scenario, assertion)
+            for scenario in own
+            for assertion in _final(scenario).get("assertions") or []
+            if assertion.get("clause") == clause.get("id")
+        ]
         failed = [(scenario, assertion) for scenario, assertion in checks if assertion.get("passed") is False]
         passed = [(scenario, assertion) for scenario, assertion in checks if assertion.get("passed") is True]
         if failed:
             scenario, assertion = failed[0]
-            lines.append(f"“{quote}” did not match in {scenario['id']}. "
-                         f"{read_phrase(assertion).capitalize()} was {format_value(assertion.get('actual'))}; "
-                         f"the test expected {format_value(assertion.get('expected'))}.")
+            lines.append(
+                f"“{quote}” did not match in {scenario['id']}. "
+                f"{read_phrase(assertion).capitalize()} was {format_value(assertion.get('actual'))}; "
+                f"the test expected {format_value(assertion.get('expected'))}."
+            )
         elif passed:
             scenario, _assertion = passed[0]
             if _final(scenario).get("status") == "PASS":
@@ -366,8 +385,11 @@ def _why_not(scenario) -> str:
     extra = review.get("feedback") or []
     details = ""
     if extra:
-        details = ("<details><summary>Full notes</summary><ul>"
-                   + "".join(f"<li>{_e(item)}</li>" for item in extra) + "</ul></details>")
+        details = (
+            "<details><summary>Full notes</summary><ul>"
+            + "".join(f"<li>{_e(item)}</li>" for item in extra)
+            + "</ul></details>"
+        )
     return f"<p>{opener}</p><ul>{shown}</ul>{details}"
 
 
@@ -380,12 +402,14 @@ def _requirement(item, scenarios) -> str:
     refused_line = ""
     if refused:
         refused_line = f"<p>Not run: {_e(', '.join(refused))}. A refused draft is not part of the plan.</p>"
-    return (f"<article class='requirement'><h3>{_e(item.get('id'))} {_badge(item.get('verdict'))}</h3>"
-            f"<p>{_e(requirement_lead(item, scenarios))}</p>"
-            f"<p>The contract says: {_e(item.get('text') or '')}</p>"
-            f"<p>Accepted tests: {_e(planned)}.</p>"
-            f"{'<ul>' + clauses + '</ul>' if clauses else ''}"
-            f"{refused_line}</article>")
+    return (
+        f"<article class='requirement'><h3>{_e(item.get('id'))} {_badge(item.get('verdict'))}</h3>"
+        f"<p>{_e(requirement_lead(item, scenarios))}</p>"
+        f"<p>The contract says: {_e(item.get('text') or '')}</p>"
+        f"<p>Accepted tests: {_e(planned)}.</p>"
+        f"{'<ul>' + clauses + '</ul>' if clauses else ''}"
+        f"{refused_line}</article>"
+    )
 
 
 def _plan(results) -> str:
@@ -394,25 +418,30 @@ def _plan(results) -> str:
     for item in results.get("requirements") or []:
         accepted = _accepted(_owned(item.get("id"), scenarios))
         if accepted:
-            names = "; ".join(f"{scenario['id']} — {scenario.get('title', '')}. {outcome(scenario)}"
-                              for scenario in accepted)
+            names = "; ".join(
+                f"{scenario['id']} — {scenario.get('title', '')}. {outcome(scenario)}" for scenario in accepted
+            )
         else:
             names = "No test was accepted, so this requirement was not planned."
         rows.append(f"<tr><td>{_e(item.get('id'))}</td><td>{_e(item.get('text') or '')}</td><td>{_e(names)}</td></tr>")
     if not rows:
         return "<p>No requirements were recorded.</p>"
-    return ("<p>Only an accepted test is part of the plan. A draft that was refused was not planned and did not run.</p>"
-            "<table><thead><tr><th>Requirement</th><th>What the contract requires</th><th>Plan and result</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table>")
+    return (
+        "<p>Only an accepted test is part of the plan. A draft that was refused was not planned and did not run.</p>"
+        "<table><thead><tr><th>Requirement</th><th>What the contract requires</th><th>Plan and result</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
 
 
 def _ran(scenario) -> str:
     repair = scenario.get("repair") or {}
-    parts = [f"<article class='requirement' id='{_e(scenario.get('id'))}'>"
-             f"<h3>{_badge(_final(scenario).get('status'))} "
-             f"{_e(scenario.get('id'))} · {_e(scenario.get('title') or '')}</h3>",
-             f"<p>For {_e(scenario.get('requirement'))}. This was meant to: {_e(scenario.get('situation') or '')}</p>",
-             f"<p>{_e(outcome(scenario))}</p>"]
+    parts = [
+        f"<article class='requirement' id='{_e(scenario.get('id'))}'>"
+        f"<h3>{_badge(_final(scenario).get('status'))} "
+        f"{_e(scenario.get('id'))} · {_e(scenario.get('title') or '')}</h3>",
+        f"<p>For {_e(scenario.get('requirement'))}. This was meant to: {_e(scenario.get('situation') or '')}</p>",
+        f"<p>{_e(outcome(scenario))}</p>",
+    ]
     if repair.get("execution") and scenario.get("execution"):
         parts.append("<p><b>First run</b></p>" + _steps(scenario["execution"]))
         reason = (scenario.get("triage") or {}).get("reason")
@@ -424,17 +453,18 @@ def _ran(scenario) -> str:
         parts.append(_steps(execution) if execution else _intended(scenario.get("test")))
         reason = (scenario.get("triage") or {}).get("reason")
         if reason:
-            parts.append("<details><summary>Recorded explanation</summary>"
-                         f"<p>{_e(reason)}</p></details>")
+            parts.append(f"<details><summary>Recorded explanation</summary><p>{_e(reason)}</p></details>")
     parts.append("</article>")
     return "".join(parts)
 
 
 def _skipped(scenario) -> str:
-    return (f"<article class='requirement' id='{_e(scenario.get('id'))}'><h3>{_badge('NOT_RUN')} {_e(scenario.get('id'))} · "
-            f"{_e(scenario.get('title') or '')}</h3>"
-            f"<p>For {_e(scenario.get('requirement'))}. This was meant to: {_e(scenario.get('situation') or '')}</p>"
-            f"{_intended(scenario.get('test'))}{_why_not(scenario)}</article>")
+    return (
+        f"<article class='requirement' id='{_e(scenario.get('id'))}'><h3>{_badge('NOT_RUN')} {_e(scenario.get('id'))} · "
+        f"{_e(scenario.get('title') or '')}</h3>"
+        f"<p>For {_e(scenario.get('requirement'))}. This was meant to: {_e(scenario.get('situation') or '')}</p>"
+        f"{_intended(scenario.get('test'))}{_why_not(scenario)}</article>"
+    )
 
 
 def _probe(probe) -> str:
@@ -463,12 +493,18 @@ def _interface(interface) -> str:
     if not interface:
         return ""
     operations = "".join(
-        f"<li><b>{_e(item.get('name'))}</b>: {_e(item.get('how'))}</li>"
-        for item in interface.get("operations") or []
+        f"<li><b>{_e(item.get('name'))}</b>: {_e(item.get('how'))}</li>" for item in interface.get("operations") or []
     )
     unknowns = interface.get("unknowns") or []
-    unknown = ("<details><summary>Things the probe did not learn</summary><ul>"
-               + "".join(f"<li>{_e(item)}</li>" for item in unknowns) + "</ul></details>") if unknowns else ""
+    unknown = (
+        (
+            "<details><summary>Things the probe did not learn</summary><ul>"
+            + "".join(f"<li>{_e(item)}</li>" for item in unknowns)
+            + "</ul></details>"
+        )
+        if unknowns
+        else ""
+    )
     summary = f"<p>{_e(interface.get('summary') or '')}</p>" if interface.get("summary") else ""
     return f"<h2>How the product is used</h2>{summary}<ul>{operations}</ul>{unknown}"
 
@@ -476,36 +512,129 @@ def _interface(interface) -> str:
 def _models(results) -> str:
     calls = results.get("model_calls") or {}
     models = results.get("models") or {}
-    names = []
-    for role in ("planner", "reviewer"):
+    role_labels = {
+        "designer": "Designer (probe, interface, plan)",
+        "coder": "Coder (design review, write tests)",
+        "healer": "Healer (triage, repair)",
+        # Legacy two-role runs.
+        "planner": "Planner",
+        "reviewer": "Reviewer",
+    }
+    rows = []
+    for role, label in role_labels.items():
         entry = models.get(role) or {}
-        if isinstance(entry, dict) and entry.get("file"):
-            names.append(f"{role} {entry['file']}")
-    named = f" {' and '.join(names)}." if names else ""
-    return (f"<p>{_e(calls.get('count', 0))} model calls, {_e(_duration(calls.get('seconds', 0)))} of inference."
-            f"{_e(named)}</p>")
+        if not isinstance(entry, dict) or not entry.get("file"):
+            continue
+        size = entry.get("bytes")
+        size_text = f" · {_bytes(size)}" if size else ""
+        rows.append(f"<tr><th>{_e(label)}</th><td><code>{_e(entry['file'])}</code>{_e(size_text)}</td></tr>")
+    if not rows:
+        # Fall back to whatever role keys are present.
+        for role, entry in models.items():
+            if role in {"runtime", "runtime_version", "context", "threads"}:
+                continue
+            if isinstance(entry, dict) and entry.get("file"):
+                rows.append(f"<tr><th>{_e(role)}</th><td><code>{_e(entry['file'])}</code></td></tr>")
+    body = "".join(rows) or '<tr><td colspan="2">No model files were recorded.</td></tr>'
+    meta = (
+        f'<p class="meta">{_e(calls.get("count", 0))} model calls · '
+        f"{_e(_duration(calls.get('seconds', 0)))} inference"
+        + (
+            f" · {_e(calls.get('completion_tokens'))} completion tokens"
+            if calls.get("completion_tokens") is not None
+            else ""
+        )
+        + ".</p>"
+    )
+    return f"<h2>Models</h2>{meta}<table>{body}</table>"
+
+
+def _bytes(value) -> str:
+    if value is None:
+        return "—"
+    number = float(value)
+    for unit, size in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
+        if number >= size or unit == "KB":
+            return f"{number / size:.1f} {unit}"
+    return str(value)
+
+
+def _avg_max(series, *, suffix="%") -> str:
+    if not series or series.get("avg") is None:
+        return "—"
+    avg = series["avg"]
+    peak = series.get("max")
+    if peak is None:
+        return f"{avg}{suffix} avg"
+    return f"{avg}{suffix} avg · {peak}{suffix} max"
+
+
+def _system(results) -> str:
+    system = results.get("system") or {}
+    if not system.get("samples"):
+        return ""
+    host = system.get("host") or {}
+    agent = system.get("agent") or {}
+    model = system.get("model_server") or {}
+    rows = [
+        ("Host CPU", _avg_max(host.get("cpu_percent") or {})),
+        ("Host memory", _avg_max(host.get("memory_percent") or {})),
+        (
+            "Host memory used",
+            f"{_bytes((host.get('memory_used_bytes') or {}).get('avg'))} avg · "
+            f"{_bytes((host.get('memory_used_bytes') or {}).get('max'))} max",
+        ),
+        (
+            "Agent process",
+            f"{_bytes((agent.get('rss_bytes') or {}).get('avg'))} avg · "
+            f"{_bytes((agent.get('rss_bytes') or {}).get('max'))} max",
+        ),
+        (
+            "Model server",
+            f"{_bytes((model.get('rss_bytes') or {}).get('avg'))} avg · "
+            f"{_bytes((model.get('rss_bytes') or {}).get('max'))} max",
+        ),
+    ]
+    body = "".join(f"<tr><th>{_e(name)}</th><td>{_e(value)}</td></tr>" for name, value in rows)
+    total = host.get("memory_total_bytes")
+    note = (
+        f'<p class="meta">{_e(system.get("samples"))} samples every '
+        f"{_e(system.get('interval_seconds'))}s" + (f" · host RAM {_e(_bytes(total))}" if total else "") + ".</p>"
+    )
+    return f"<h2>Machine</h2>{note}<table>{body}</table>"
 
 
 def render_html(results: dict) -> str:
     scenarios = results.get("scenarios") or []
     requirements = "".join(_requirement(item, scenarios) for item in results.get("requirements") or [])
-    ran = [scenario for scenario in scenarios if scenario.get("execution") or (scenario.get("repair") or {}).get("execution")]
+    ran = [
+        scenario
+        for scenario in scenarios
+        if scenario.get("execution") or (scenario.get("repair") or {}).get("execution")
+    ]
     skipped = [scenario for scenario in scenarios if _final(scenario).get("status") == "NOT_RUN"]
     ran_html = "".join(_ran(scenario) for scenario in ran) or "<p>Nothing was run.</p>"
     if skipped:
-        skipped_html = ("<p>These were written and then refused. They are not part of the plan.</p>"
-                        + "".join(_skipped(scenario) for scenario in skipped))
+        skipped_html = "<p>These were written and then refused. They are not part of the plan.</p>" + "".join(
+            _skipped(scenario) for scenario in skipped
+        )
     elif scenarios:
         skipped_html = "<p>Every written test was run.</p>"
     else:
         skipped_html = "<p>No test was written.</p>"
     probes = "".join(_probe(item) for item in results.get("probes") or [])
-    probe_block = (f"<details><summary>What the probe saw ({len(results.get('probes') or [])} calls)</summary>"
-                   f"<ol>{probes}</ol></details>") if probes else ""
+    probe_block = (
+        (
+            f"<details><summary>What the probe saw ({len(results.get('probes') or [])} calls)</summary>"
+            f"<ol>{probes}</ol></details>"
+        )
+        if probes
+        else ""
+    )
     contract = results.get("contract") or {}
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{_e(results.get('target'))} · {_e(results.get('run_id'))}</title>
+<title>{_e(results.get("target"))} · {_e(results.get("run_id"))}</title>
 <style>
 :root {{ color-scheme: dark; --bg:#101319; --panel:#181d26; --line:#2f3849; --ink:#eff3fb; --dim:#a3b0c4; --blue:#a1bcff; --pass:#a1ebc3; --fail:#ffb3b9; --warn:#f9d192; }}
 body {{ font: 16px/1.5 "Segoe UI",system-ui,sans-serif; margin: 2rem auto; max-width: 980px; color: var(--ink); background: radial-gradient(ellipse at top right,#1b2333 0%,var(--bg) 54%) fixed; padding: 0 1rem 3rem; }}
@@ -526,30 +655,33 @@ th {{ color: var(--dim); font-weight: 650; }}
 code {{ overflow-wrap: anywhere; background: #111722; border: 1px solid var(--line); border-radius: 7px; padding: 0 .25rem; }}
 details summary {{ cursor: pointer; }}
 </style></head><body>
-<h1>{_e(results.get('target'))}</h1>
+<h1>{_e(results.get("target"))}</h1>
 <p class="lead">{_e(_headline(results))}</p>
-<p class="meta">Run <code>{_e(results.get('run_id'))}</code> · {_e(results.get('started_at'))} · {_e(_duration(results.get('seconds')))}
-· contract <code>{_e(contract.get('path'))}</code></p>
+<p class="meta">Run <code>{_e(results.get("run_id"))}</code> · {_e(results.get("started_at"))} · {_e(_duration(results.get("seconds")))}
+· framework <code>{_e(((results.get("framework") or {}).get("display")) or "unknown")}</code>
+· contract <code>{_e(contract.get("path"))}</code>
+· plan {_e(results.get("plan_source") or "generated")}</p>
+{_models(results)}
 <h2>Requirements</h2>
-{requirements or '<p>No requirements were recorded.</p>'}
+{requirements or "<p>No requirements were recorded.</p>"}
 <h2>Plan</h2>
 {_plan(results)}
 <h2>What ran</h2>
 {ran_html}
 <h2>What did not run</h2>
 {skipped_html}
-{_interface(results.get('interface') or {})}
+{_interface(results.get("interface") or {})}
 {probe_block}
-<h2>Models</h2>
-{_models(results)}
+{_system(results)}
 <p class="meta">Evidence log: <a href="evidence.jsonl">evidence.jsonl</a> · model calls in <code>model-calls/</code></p>
 </body></html>
 """
 
 
 def write_reports(run_dir: Path, results: dict) -> Path:
-    (run_dir / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str) + "\n",
-                                          encoding="utf-8")
+    (run_dir / "results.json").write_text(
+        json.dumps(results, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
+    )
     report = run_dir / "report.html"
     report.write_text(render_html(results), encoding="utf-8")
     return report

@@ -10,19 +10,26 @@ from pathlib import Path
 from .report import action, expectation, format_value, observation, plain_problem
 
 STAGE = {
-    "probe": ("Probe", "The planner tried the product to learn how to run it. What it printed here is not the expected result."),
-    "interface": ("Interface", "How the planner described the product after the probe."),
-    "plan": ("Plan", "The tests it intended to write."),
-    "test": ("Writing tests", "Each draft, including the ones sent back to be corrected."),
-    "review": ("Review", "Which drafts were accepted. Only an accepted test is part of the plan."),
-    "execute": ("Running tests", "The accepted tests that were run."),
+    "probe": (
+        "Probe",
+        "The designer tried the product to learn how to run it. What it printed here is not the expected result.",
+    ),
+    "interface": ("Interface", "How the designer described the product after the probe."),
+    "plan": ("Plan", "The tests the designer intended to write."),
+    "design-review": (
+        "Design review",
+        "Whether the planned scenarios cover the contract before automation is written.",
+    ),
+    "test": ("Writing tests", "Each automation draft written by the coder."),
+    "review": ("Review", "Legacy pre-run code review entries from older runs."),
+    "execute": ("Running tests", "The grounded tests that were run."),
     "triage": ("Why it failed", "How a failed run was classified."),
-    "revise": ("Rewriting refused tests", "Refused tests were sent back to the planner."),
-    "re-review": ("Reviewing the rewrites", "The rewritten tests, accepted or refused."),
+    "revise": ("Rewriting refused tests", "Legacy rewrite entries from older runs."),
+    "re-review": ("Reviewing the rewrites", "Legacy rewrite-review entries from older runs."),
     "repair": ("Correcting a test", "A failure that was judged to be a mistake in the test."),
-    "repair-review": ("Reviewing the correction", "Whether the corrected test was accepted."),
+    "repair-review": ("Reviewing the correction", "Legacy repair-review entries from older runs."),
     "repair-execute": ("Running the corrected test", "The corrected test, run again."),
-    "not-run": ("Not run", "These were written and then refused, so they did not run."),
+    "not-run": ("Not run", "These were not grounded, so they did not run."),
     "verdict": ("Verdicts", "The result for each requirement."),
     "run": ("Finished", "The run ended."),
 }
@@ -84,14 +91,16 @@ def _probe(event) -> tuple[str, str]:
 
 def _interface(detail) -> str:
     operations = "".join(
-        f"<li><b>{_e(item.get('name'))}</b>. {_e(item.get('how'))}</li>"
-        for item in detail.get("operations") or []
+        f"<li><b>{_e(item.get('name'))}</b>. {_e(item.get('how'))}</li>" for item in detail.get("operations") or []
     )
     unknowns = detail.get("unknowns") or []
     extra = ""
     if unknowns:
-        extra = ("<details><summary>Not learned from the probe</summary><ul>"
-                 + "".join(f"<li>{_e(item)}</li>" for item in unknowns) + "</ul></details>")
+        extra = (
+            "<details><summary>Not learned from the probe</summary><ul>"
+            + "".join(f"<li>{_e(item)}</li>" for item in unknowns)
+            + "</ul></details>"
+        )
     summary = f"<p>{_e(detail.get('summary'))}</p>" if detail.get("summary") else ""
     return summary + f"<ul>{operations}</ul>" + extra
 
@@ -100,9 +109,11 @@ def _plan(detail) -> str:
     rows = []
     for scenario in detail.get("scenarios") or []:
         clauses = ", ".join(scenario.get("clauses") or [])
-        rows.append(f"<li><b>{_e(scenario.get('id'))}</b> {_e(scenario.get('title'))} "
-                    f"for {_e(scenario.get('requirement'))}. {_e(scenario.get('situation'))} "
-                    f"<span class='meta'>Covers {_e(clauses)}.</span></li>")
+        rows.append(
+            f"<li><b>{_e(scenario.get('id'))}</b> {_e(scenario.get('title'))} "
+            f"for {_e(scenario.get('requirement'))}. {_e(scenario.get('situation'))} "
+            f"<span class='meta'>Covers {_e(clauses)}.</span></li>"
+        )
     return f"<ul>{''.join(rows)}</ul>"
 
 
@@ -135,8 +146,7 @@ def _test(event) -> tuple[str, str]:
     checks = "".join(f"<li>{_e(expectation(item))}</li>" for item in test.get("assertions") or [])
     if problems:
         note = "<ul>" + "".join(f"<li>{_e(plain_problem(item))}</li>" for item in problems[:3]) + "</ul>"
-        return "fail", (f"<h3>{_badge('Not runnable', 'fail')} {_e(head)}</h3>"
-                        f"<ol>{steps}</ol><ul>{checks}</ul>{note}")
+        return "fail", (f"<h3>{_badge('Not runnable', 'fail')} {_e(head)}</h3><ol>{steps}</ol><ul>{checks}</ul>{note}")
     if test:
         return "pass", f"<h3>{_badge('Written', 'pass')} {_e(head)}</h3><ol>{steps}</ol><ul>{checks}</ul>"
     return "warn", f"<p>{_e(event.get('message') or '')}</p>"
@@ -151,15 +161,18 @@ def _review(event) -> tuple[str, str]:
     shown = "".join(f"<li>{_e(plain_problem(item))}</li>" for item in feedback[:2])
     extra = ""
     if len(feedback) > 2:
-        extra = ("<details><summary>Full notes</summary><ul>"
-                 + "".join(f"<li>{_e(item)}</li>" for item in feedback) + "</ul></details>")
+        extra = (
+            "<details><summary>Full notes</summary><ul>"
+            + "".join(f"<li>{_e(item)}</li>" for item in feedback)
+            + "</ul></details>"
+        )
     body = f"<ul>{shown}</ul>" if shown else ""
     return kind, f"<h3>{_badge(word, kind)} {_e(name)}</h3>{body}{extra}"
 
 
 def _checks(detail) -> str:
     rows = detail.get("results") or []
-    written = ((detail.get("test") or {}).get("assertions") or [])
+    written = (detail.get("test") or {}).get("assertions") or []
     items = []
     for index, row in enumerate(rows):
         merged = {**(written[index] if index < len(written) else {}), **row}
@@ -257,15 +270,29 @@ def _prepare(events):
         if event.get("kind") == "progress":
             if "revise" in (event.get("message") or "") and not noted_revise:
                 noted_revise = True
-                prepared.append({"kind": "note", "phase": "revise", "at": event.get("at"),
-                                 "message": "The planner rewrote the tests that had been refused.", "detail": {}})
+                prepared.append(
+                    {
+                        "kind": "note",
+                        "phase": "revise",
+                        "at": event.get("at"),
+                        "message": "The planner rewrote the tests that had been refused.",
+                        "detail": {},
+                    }
+                )
             continue
         if event.get("kind") == "case_start":
             continue
         detail = event.get("detail") or {}
         if event.get("phase") == "probe" and "calls" in detail:
-            prepared.append({"kind": "note", "phase": "probe", "at": event.get("at"),
-                             "message": event.get("message") or "Probe finished.", "detail": {}})
+            prepared.append(
+                {
+                    "kind": "note",
+                    "phase": "probe",
+                    "at": event.get("at"),
+                    "message": event.get("message") or "Probe finished.",
+                    "detail": {},
+                }
+            )
             continue
         if event.get("kind") == "case_end":
             if detail.get("status") == "NOT_RUN":
@@ -315,7 +342,9 @@ def _summary(phase, kinds) -> str:
 
 
 def render_log(events: list[dict]) -> str:
-    finals = {event.get("case_id"): event for event in events if event.get("kind") == "case_end" and event.get("case_id")}
+    finals = {
+        event.get("case_id"): event for event in events if event.get("kind") == "case_end" and event.get("case_id")
+    }
     prepared = _prepare(events)
     groups = _groups(prepared)
     sections = []
@@ -338,8 +367,10 @@ def render_log(events: list[dict]) -> str:
         count = _summary(phase, kinds)
         heading = f"{title}" + (f" — {count}" if count else "")
         nav.append(f"<a href='#{_e(anchor)}'>{_e(heading)}</a>")
-        sections.append(f"<section id='{_e(anchor)}'><h2>{_e(heading)}</h2><p class='meta'>{_e(blurb)}</p>"
-                        f"{''.join(rendered)}</section>")
+        sections.append(
+            f"<section id='{_e(anchor)}'><h2>{_e(heading)}</h2><p class='meta'>{_e(blurb)}</p>"
+            f"{''.join(rendered)}</section>"
+        )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Run log</title>
@@ -362,8 +393,8 @@ details summary {{ cursor: pointer; }}
 </style></head><body>
 <h1>Run log</h1>
 <p>{_e(lead)}</p>
-<nav>{''.join(nav)}</nav>
-{''.join(sections)}
+<nav>{"".join(nav)}</nav>
+{"".join(sections)}
 </body></html>
 """
 
@@ -441,22 +472,36 @@ def _call_block(event, call, number) -> str:
     if meta:
         meta_line = "\n" + "  ".join(f"{key}: {value}" for key, value in meta.items())
     warning = ""
-    if finish != "stop":
+    if finish not in {"stop", "unknown"}:
         warning = f"\nThe answer did not finish normally ({finish})."
-    header = "  ".join(part for part in (f"[{when}]" if when else "", f"call {number:03d}", role, phase, timing, finish) if part)
-    return "\n".join([
-        header + meta_line + warning,
-        "",
-        "System",
-        _message(call.get("request"), "system") or "(none)",
-        "",
-        "Asked",
-        _message(call.get("request"), "user") or "(none)",
-        "",
-        "Answer",
-        _answer_text(call.get("response")),
-        "",
-    ])
+    elif finish == "unknown" and call.get("error"):
+        warning = f"\nThe answer did not finish normally ({call.get('error')})."
+    header = "  ".join(
+        part for part in (f"[{when}]" if when else "", f"call {number:03d}", role, phase, timing, finish) if part
+    )
+    schema = (((call.get("request") or {}).get("response_format") or {}).get("json_schema") or {}).get("schema")
+    schema_block = ["", "Schema", as_text(schema)] if schema else []
+    response = call.get("response")
+    if response in (None, ""):
+        answer = call.get("error") or "(no response)"
+    else:
+        answer = _answer_text(response)
+    return "\n".join(
+        [
+            header + meta_line + warning,
+            "",
+            "System",
+            _message(call.get("request"), "system") or "(none)",
+            "",
+            "Asked",
+            _message(call.get("request"), "user") or "(none)",
+            *schema_block,
+            "",
+            "Answer",
+            answer,
+            "",
+        ]
+    )
 
 
 def _detail_text(event) -> str:
@@ -501,8 +546,10 @@ def render_text_log(events: list[dict], calls: list[dict] | None = None) -> str:
             matched = _WRITING.match(message)
             if matched and pending:
                 role, phase = matched.groups()
-                index = next((i for i, call in enumerate(pending)
-                              if call.get("role") == role and call.get("phase") == phase), None)
+                index = next(
+                    (i for i, call in enumerate(pending) if call.get("role") == role and call.get("phase") == phase),
+                    None,
+                )
                 if index is not None:
                     number += 1
                     lines.append(_call_block(event, pending.pop(index), number))

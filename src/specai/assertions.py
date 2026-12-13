@@ -139,8 +139,8 @@ def form_problems(assertion: dict) -> list[str]:
     kind, arg = assertion["extract"]["kind"], assertion["extract"]["arg"]
     if kind == "line" and not re.fullmatch(r"-?[1-9]\d*", arg.strip()):
         problems.append(
-            f"extract line arg must be the line number in digits, such as \"1\" for the first line or "
-            f"\"-1\" for the last. {arg!r} is not a line number, so this assertion cannot be read"
+            f'extract line arg must be the line number in digits, such as "1" for the first line or '
+            f'"-1" for the last. {arg!r} is not a line number, so this assertion cannot be read'
         )
     elif kind == "regex":
         try:
@@ -158,7 +158,9 @@ def form_problems(assertion: dict) -> list[str]:
         try:
             re.compile(render(expected))
         except re.error as error:
-            problems.append(f"matches expected a regular expression, but {render(expected)!r} did not compile ({error})")
+            problems.append(
+                f"matches expected a regular expression, but {render(expected)!r} did not compile ({error})"
+            )
     elif assertion["compare"] == "type" and render(expected) not in TYPES:
         problems.append(f"type expected one of {', '.join(TYPES)}. Got {render(expected)!r}")
     return problems
@@ -204,14 +206,39 @@ def _fixture_expectation(requirement: str, fixtures: dict[str, str] | None, expe
     return bool(found and not found[2])
 
 
+_QUOTED_SPAN = re.compile(r'"([^"\n]+)"')
+_STATE_WORD = re.compile(
+    r"\b(?:present|absent|checked|unchecked|visible|hidden|enabled|disabled|removed|restored|true|false)\b",
+    re.IGNORECASE,
+)
+
+
+def _condition_advice(quote: str, expected) -> str | None:
+    """A homemade sentence is not an inferred value when the clause states a condition."""
+    if not isinstance(expected, str) or not expected.strip():
+        return None
+    if _QUOTED_SPAN.search(quote or ""):
+        return None
+    if not _STATE_WORD.search(expected) and not _STATE_WORD.search(quote or ""):
+        return None
+    return (
+        f"expected value {expected!r} is not a string this clause states. "
+        "The clause describes a condition and quotes no string. Read that condition from the "
+        "product into evidence JSON as a boolean or number and assert it with equals and basis "
+        "inferred (checkbox_present equals false when the checkbox is removed; checkbox_checked "
+        "equals false when it is unchecked). Do not assert a sentence, and do not mark a sentence inferred."
+    )
+
+
 def _fixture_correction(name: str, converted: str, *, basis: str, missing_break: bool) -> str:
     shown = json.dumps(converted, ensure_ascii=False)
     if missing_break:
-        text = (f"expected value is {name} after the conversion the requirement states, "
-                f"apart from the final line break. The expected text is {shown}.")
+        text = (
+            f"expected value is {name} after the conversion the requirement states, "
+            f"apart from the final line break. The expected text is {shown}."
+        )
     else:
-        text = (f"expected value is {name} after the conversion the requirement states. "
-                f"The expected text is {shown}.")
+        text = f"expected value is {name} after the conversion the requirement states. The expected text is {shown}."
     if basis == "literal":
         text += " Mark the assertion inferred."
     return text
@@ -222,7 +249,10 @@ def grounding_problems(assertion: dict, requirement: str, fixtures: dict[str, st
     problems = []
     quote = normalize(assertion.get("quote", ""))
     if not quote or quote not in normalize(requirement):
-        problems.append("quote must be an exact, contiguous span of the requirement text")
+        problems.append(
+            "quote must be an exact, contiguous span of this requirement's text. "
+            "Prove only this requirement; other requirements have their own tests"
+        )
     basis = assertion.get("basis")
     if basis not in BASES:
         problems.append("basis must be literal or inferred")
@@ -236,26 +266,60 @@ def grounding_problems(assertion: dict, requirement: str, fixtures: dict[str, st
             found = _fixture_match(requirement, fixtures, assertion.get("expected"))
             if found:
                 problems.append(_fixture_correction(found[0], found[1], basis="literal", missing_break=found[2]))
-            else:
+            elif re.search(r"\bPASSED\b|\bFAILED\b", render(assertion.get("expected")), re.IGNORECASE):
                 problems.append(
-                    f"expected value {render(assertion.get('expected'))!r} does not appear in the quote; "
-                    "copy it from the contract or mark the assertion inferred"
+                    f"expected value {render(assertion.get('expected'))!r} is a homemade pass/fail banner, "
+                    "not a contract value. Print the requirement's quoted strings in evidence JSON and "
+                    "assert those with equals or contains and basis literal."
                 )
-    elif (basis == "inferred" and assertion.get("compare") in {"equals", "contains", "not_contains"}
-          and isinstance(assertion.get("expected"), str)):
+            else:
+                advice = _condition_advice(assertion.get("quote", ""), assertion.get("expected"))
+                if advice:
+                    problems.append(advice)
+                else:
+                    problems.append(
+                        f"expected value {render(assertion.get('expected'))!r} does not appear in the quote; "
+                        "copy it from the contract or mark the assertion inferred"
+                    )
+    elif basis == "inferred" and assertion.get("compare") == "matches" and _conversions(assertion.get("quote", "")):
+        problems.append(
+            "When the requirement says a named fixture is printed or converted, the expected text is "
+            "that fixture after the conversion, including its line breaks. Check it with equals or "
+            "contains. Do not use matches to guess the shape of the text."
+        )
+    elif (
+        basis == "inferred"
+        and assertion.get("compare") in {"equals", "contains", "not_contains"}
+        and isinstance(assertion.get("expected"), str)
+    ):
         expected = assertion.get("expected")
-        if (normalize(expected) and normalize(expected) not in normalize(requirement)
-                and not _fixture_expectation(requirement, fixtures, expected)):
+        if (
+            normalize(expected)
+            and normalize(expected) not in normalize(requirement)
+            and not _fixture_expectation(requirement, fixtures, expected)
+        ):
             found = _fixture_match(requirement, fixtures, expected)
             if found:
                 problems.append(_fixture_correction(found[0], found[1], basis="inferred", missing_break=True))
             else:
-                problems.append(
-                    f"expected value {expected!r} appears nowhere in the requirement. "
-                    "What the probe observed is evidence of how to run the product, not the expected value. "
-                    "If the requirement says a named fixture is printed or converted, the expected text is "
-                    "that fixture after the conversion, including its line breaks. "
-                    "Use text the requirement states. Reserve inferred for a value the contract implies "
-                    "without spelling it, such as an exit code."
-                )
+                banner = re.search(r"\bPASSED\b|\bFAILED\b", expected, re.IGNORECASE)
+                if banner:
+                    problems.append(
+                        f"expected value {expected!r} is a homemade pass/fail banner, not a contract "
+                        "value. Print the requirement's quoted strings in evidence JSON and assert "
+                        "those with equals or contains and basis literal."
+                    )
+                else:
+                    advice = _condition_advice(assertion.get("quote", ""), expected)
+                    if advice:
+                        problems.append(advice)
+                    else:
+                        problems.append(
+                            f"expected value {expected!r} appears nowhere in the requirement. "
+                            "What the probe observed is evidence of how to run the product, not the expected value. "
+                            "If the requirement says a named fixture is printed or converted, the expected text is "
+                            "that fixture after the conversion, including its line breaks. "
+                            "Use text the requirement states. Reserve inferred for a value the contract implies "
+                            "without spelling it, such as an exit code."
+                        )
     return problems

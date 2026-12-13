@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>SpecAI Runner · Run history</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="top"><div class="shell top-inner">
+    <a class="brand" href="/" aria-label="SpecAI Runner home"><span class="mark" aria-hidden="true">↗</span> SpecAI Runner</a>
+    <span id="connection" class="connection" role="status">Connecting…</span>
+  </div></header>
+  <main class="shell">
+    <div class="heading">
+      <div><h1>Test runs</h1><p>Review executions, coverage decisions, and evidence across targets.</p></div>
+      <button id="refresh" class="button" type="button">Refresh</button>
+    </div>
+    <div class="workspace">
+      <section class="history panel" aria-labelledby="history-title">
+        <header class="section-header"><h2 id="history-title">Run history</h2><span id="run-count" class="muted"></span></header>
+        <div class="filters">
+          <label>Target<select id="target"><option value="">All targets</option><option value="tab5">Tab5</option><option value="todomvc">TodoMVC</option><option value="nopcommerce">nopCommerce</option></select></label>
+          <label>Result<select id="status"><option value="">All results</option><option>RUNNING</option><option>PASS</option><option>FAIL</option><option>INCONCLUSIVE</option><option>ERROR</option><option>CANCELLED</option></select></label>
+        </div>
+        <div id="runs" class="runs"></div>
+        <div class="pager" id="pager" hidden><button class="button" type="button" id="back">Previous</button><button class="button" type="button" id="next">Next</button></div>
+      </section>
+      <section class="detail panel" id="detail" aria-label="Run details">
+        <div class="blank">Select a run to view its results.</div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

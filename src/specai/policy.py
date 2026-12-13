@@ -1,43 +1,51 @@
-"""The access policy and the generic tools it permits.
+"""The access policy and the sandboxed workspace tools.
 
-Models choose tools and arguments. The policy, written by a person in the contract,
-fixes what each tool can reach.
+Every run gets a workspace. Models may write helpers and run shell commands there.
+The access block configures the sandbox (network, timeout, seed files) and the budget.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
-import http.client
+import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
-from contextlib import closing
 from pathlib import Path
-from urllib.parse import urlsplit
 
+from . import skills as skillkit
 from .evidence import Recorder
 
 OUTPUT_LIMIT = 20_000
 BODY_LIMIT = 100_000
 FIXTURE_LIMIT = 20_000_000
+SHELL_LIMIT = 8_000
 TOOL_FIELDS = {
-    "run_process": ("exit_code", "stdout", "stderr"),
+    "run_shell": ("exit_code", "stdout", "stderr", "evidence"),
+    "write_file": ("path", "bytes"),
     "read_file": ("content", "size", "sha256"),
     "list_files": ("entries",),
-    "sqlite_query": ("columns", "rows"),
-    "http_request": ("status", "content_type", "body"),
 }
-POLICY_KEYS = {"vars", "process", "files", "sqlite", "http", "budget"}
-BUDGET_LIMITS = {"probe_calls": (12, 1, 40), "test_steps": (6, 1, 12), "scenarios_per_requirement": (3, 1, 5)}
-HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
-LOOPBACK = {"127.0.0.1", "localhost", "::1"}
-HTTP_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*")
+WORKSPACE_TOOLS = tuple(TOOL_FIELDS)
+POLICY_KEYS = {"vars", "workspace", "budget"}
+BUDGET_LIMITS = {"probe_calls": (20, 1, 60), "test_steps": (8, 1, 16), "scenarios_per_requirement": (3, 1, 5)}
+INSTALLISH = re.compile(
+    r"(pip3?|python(?:\.\w+)?\s+-m\s+pip|uv|poetry|npm|npx)\b[\s\S]*\binstall\b"
+    r"|(?:python(?:\.\w+)?\s+-m\s+)?playwright\s+install",
+    re.IGNORECASE,
+)
 VARIABLE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+UNREACHABLE_PREFIXES = (
+    "Shell timed out",
+    "Shell could not start",
+    "HTTP request failed",
+    "Process could not start",
+    "Process timed out",
+)
 
 
 class PolicyError(ValueError):
@@ -50,10 +58,12 @@ class ToolError(RuntimeError):
 
 def _substitute(value, variables):
     if isinstance(value, str):
+
         def replace(match):
             if match[1] not in variables:
                 raise PolicyError(f"Undefined policy variable ${{{match[1]}}}")
             return variables[match[1]]
+
         return VARIABLE.sub(replace, value)
     if isinstance(value, list):
         return [_substitute(item, variables) for item in value]
@@ -73,122 +83,6 @@ def _keys(section, name, allowed, required=()):
         raise PolicyError(f"Policy section {name} is missing: {', '.join(sorted(missing))}")
 
 
-class Policy:
-    def __init__(self, raw: dict, base: Path, overrides: dict[str, str] | None = None):
-        if not isinstance(raw, dict):
-            raise PolicyError("The access policy must be an object")
-        unknown = set(raw) - POLICY_KEYS
-        if unknown:
-            raise PolicyError(f"Unknown policy sections: {', '.join(sorted(unknown))}")
-        variables = dict(raw.get("vars", {}))
-        variables.update(overrides or {})
-        if any(not isinstance(key, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)
-               or not isinstance(value, str) for key, value in variables.items()):
-            raise PolicyError("Policy variables need uppercase names and string values")
-        raw = _substitute({key: value for key, value in raw.items() if key != "vars"}, variables)
-        self.base = Path(base).resolve()
-        self.variables = variables
-        self.process = self._process(raw["process"]) if "process" in raw else None
-        self.files = self._files(raw["files"]) if "files" in raw else None
-        self.sqlite = self._sqlite(raw["sqlite"]) if "sqlite" in raw else None
-        self.http = self._http(raw["http"]) if "http" in raw else None
-        self.budget = self._budget(raw.get("budget", {}))
-        self.tools = [name for name, enabled in (
-            ("run_process", self.process), ("read_file", self.files), ("list_files", self.files),
-            ("sqlite_query", self.sqlite), ("http_request", self.http),
-        ) if enabled]
-        if not self.tools:
-            raise PolicyError("The access policy grants no tools")
-
-    def path(self, value: str) -> Path:
-        candidate = Path(value)
-        return (candidate if candidate.is_absolute() else self.base / candidate).resolve()
-
-    def _process(self, section):
-        _keys(section, "process", {"command", "fixtures", "env", "timeout_seconds"}, {"command"})
-        command = section["command"]
-        if (not isinstance(command, list) or not command
-                or any(not isinstance(part, str) or not part for part in command)):
-            raise PolicyError("process.command must be a non-empty array of strings")
-        executable = command[0]
-        if executable in {"python", "python3"}:
-            resolved = sys.executable
-        elif "/" in executable or "\\" in executable:
-            resolved = str(self.path(executable))
-            if not Path(resolved).is_file():
-                raise PolicyError(f"process executable not found: {executable}")
-        else:
-            resolved = shutil.which(executable)
-            if not resolved:
-                raise PolicyError(f"process executable not found on PATH: {executable}")
-        fixtures = section.get("fixtures")
-        if fixtures is not None:
-            fixtures = self.path(fixtures)
-            if not fixtures.is_dir():
-                raise PolicyError(f"process.fixtures is not a directory: {fixtures}")
-        env = section.get("env", {})
-        if not isinstance(env, dict) or any(not isinstance(v, str) for v in env.values()):
-            raise PolicyError("process.env must map names to strings")
-        env = {key: str(self.path(value)) if value.startswith(("./", "../")) else value
-               for key, value in env.items()}
-        timeout = section.get("timeout_seconds", 10)
-        if type(timeout) is not int or not 1 <= timeout <= 120:
-            raise PolicyError("process.timeout_seconds must be an integer from 1 to 120")
-        return {"command": [resolved, *command[1:]], "display": command, "fixtures": fixtures,
-                "env": env, "timeout": timeout}
-
-    def _files(self, section):
-        _keys(section, "files", {"root"}, {"root"})
-        root = self.path(section["root"])
-        if not root.is_dir():
-            raise PolicyError(f"files.root is not a directory: {root}")
-        return {"root": root}
-
-    def _sqlite(self, section):
-        _keys(section, "sqlite", {"database"}, {"database"})
-        database = self.path(section["database"])
-        if not database.is_file():
-            raise PolicyError(f"sqlite.database is not a file: {database}")
-        return {"database": database}
-
-    def _http(self, section):
-        _keys(section, "http", {"origin", "methods"}, {"origin"})
-        parts = urlsplit(section["origin"])
-        if (parts.scheme != "http" or parts.hostname not in LOOPBACK or not parts.port
-                or parts.username or parts.password or parts.path not in {"", "/"}
-                or parts.query or parts.fragment):
-            raise PolicyError("http.origin must be a loopback origin such as http://127.0.0.1:8000")
-        methods = section.get("methods", ["GET"])
-        if not isinstance(methods, list) or not methods or set(methods) - set(HTTP_METHODS):
-            raise PolicyError(f"http.methods must be a subset of {', '.join(HTTP_METHODS)}")
-        return {"host": parts.hostname, "port": parts.port, "origin": section["origin"].rstrip("/"),
-                "methods": list(dict.fromkeys(methods))}
-
-    def _budget(self, section):
-        _keys(section, "budget", set(BUDGET_LIMITS))
-        budget = {}
-        for key, (default, low, high) in BUDGET_LIMITS.items():
-            value = section.get(key, default)
-            if type(value) is not int or not low <= value <= high:
-                raise PolicyError(f"budget.{key} must be an integer from {low} to {high}")
-            budget[key] = value
-        return budget
-
-    def summary(self) -> dict:
-        result = {"tools": self.tools, "budget": self.budget}
-        if self.process:
-            result["process"] = {"command": self.process["display"],
-                                 "fixtures": self.process["fixtures"].name if self.process["fixtures"] else None,
-                                 "timeout_seconds": self.process["timeout"]}
-        if self.files:
-            result["files"] = {"root": self.files["root"].name}
-        if self.sqlite:
-            result["sqlite"] = {"database": self.sqlite["database"].name}
-        if self.http:
-            result["http"] = {"origin": self.http["origin"], "methods": self.http["methods"]}
-        return result
-
-
 def _text(data: bytes, limit=OUTPUT_LIMIT) -> tuple[str, bool]:
     text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
     return text[:limit], len(text) > limit
@@ -203,12 +97,220 @@ def _inside(root: Path, relative) -> Path:
     return target
 
 
-class Toolbox:
-    """Execute tool calls permitted by the policy and record each one as evidence."""
+def _load_object(text: str):
+    """A JSON object, or the same shape printed with Python literals (True, False, None)."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict):
+        try:
+            data = ast.literal_eval(text)
+        except (SyntaxError, ValueError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    evidence = data.get("evidence")
+    if isinstance(evidence, dict):
+        return evidence
+    return data
 
-    def __init__(self, policy: Policy, recorder: Recorder):
+
+def parse_evidence(stdout: str):
+    """An object the helper printed: {"evidence": {...}}, or that object itself.
+
+    JSON is preferred. A Python literal is accepted when the helper printed True, False,
+    or None instead of true, false, or null.
+    """
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start : end + 1])
+    for candidate in candidates:
+        found = _load_object(candidate)
+        if found is not None:
+            return found
+    return None
+
+
+def is_install_command(command: str) -> bool:
+    """True when the shell command is acquiring packages or browser binaries."""
+    return bool(INSTALLISH.search(command or ""))
+
+
+def product_shell_call(command: str, result: dict | None) -> bool:
+    """A shell call that exercised the product rather than installing tooling."""
+    if result is None or "exit_code" not in result:
+        return False
+    if is_install_command(command):
+        return False
+    if result.get("evidence") is not None:
+        return True
+    return True
+
+
+def helper_crashed(result: dict | None) -> bool:
+    """True when a helper died with a Python traceback instead of returning product output."""
+    if not isinstance(result, dict):
+        return False
+    return "Traceback (most recent call last):" in str(result.get("stderr") or "")
+
+
+class Policy:
+    def __init__(self, raw: dict, base: Path, overrides: dict[str, str] | None = None):
+        if not isinstance(raw, dict):
+            raise PolicyError("The access policy must be an object")
+        unknown = set(raw) - POLICY_KEYS
+        if unknown:
+            raise PolicyError(f"Unknown policy sections: {', '.join(sorted(unknown))}")
+        variables = dict(raw.get("vars", {}))
+        variables.update(overrides or {})
+        if any(
+            not isinstance(key, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) or not isinstance(value, str)
+            for key, value in variables.items()
+        ):
+            raise PolicyError("Policy variables need uppercase names and string values")
+        raw = _substitute({key: value for key, value in raw.items() if key != "vars"}, variables)
+        self.base = Path(base).resolve()
+        self.variables = variables
+        self.workspace = self._workspace(raw.get("workspace", {}))
+        self.budget = self._budget(raw.get("budget", {}))
+        self.tools = list(WORKSPACE_TOOLS)
+
+    def path(self, value: str) -> Path:
+        candidate = Path(value)
+        return (candidate if candidate.is_absolute() else self.base / candidate).resolve()
+
+    def _workspace(self, section):
+        _keys(section, "workspace", {"network", "timeout_seconds", "install_timeout_seconds", "seed"})
+        network = section.get("network", False)
+        if type(network) is not bool:
+            raise PolicyError("workspace.network must be a boolean")
+        timeout = section.get("timeout_seconds", 60)
+        if type(timeout) is not int or not 1 <= timeout <= 300:
+            raise PolicyError("workspace.timeout_seconds must be an integer from 1 to 300")
+        install_timeout = section.get("install_timeout_seconds", 600)
+        if type(install_timeout) is not int or not 60 <= install_timeout <= 900:
+            raise PolicyError("workspace.install_timeout_seconds must be an integer from 60 to 900")
+        seed = section.get("seed", [])
+        if not isinstance(seed, list) or any(not isinstance(item, str) or not item for item in seed):
+            raise PolicyError("workspace.seed must be an array of relative paths")
+        resolved = []
+        for item in seed:
+            source = self.path(item)
+            if not source.exists():
+                raise PolicyError(f"workspace.seed path not found: {item}")
+            resolved.append(source)
+        return {"network": network, "timeout": timeout, "install_timeout": install_timeout, "seed": resolved}
+
+    def _budget(self, section):
+        _keys(section, "budget", set(BUDGET_LIMITS))
+        budget = {}
+        for key, (default, low, high) in BUDGET_LIMITS.items():
+            value = section.get(key, default)
+            if type(value) is not int or not low <= value <= high:
+                raise PolicyError(f"budget.{key} must be an integer from {low} to {high}")
+            budget[key] = value
+        return budget
+
+    def summary(self) -> dict:
+        return {
+            "tools": self.tools,
+            "budget": self.budget,
+            "workspace": {
+                "network": self.workspace["network"],
+                "timeout_seconds": self.workspace["timeout"],
+                "install_timeout_seconds": self.workspace["install_timeout"],
+                "seed": [path.name for path in self.workspace["seed"]],
+            },
+        }
+
+
+class Toolbox:
+    """Execute workspace tool calls and record each one as evidence."""
+
+    def __init__(self, policy: Policy, recorder: Recorder, workspace: Path, skills_root: Path | None = None):
         self.policy = policy
         self.recorder = recorder
+        self.workspace = Path(workspace).resolve()
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.skills_root = Path(skills_root).resolve() if skills_root else None
+        self.skills_available: list[dict] = []
+        self.browsers_path = self.workspace / ".pw-browsers"
+        self._seed()
+        self._ensure_venv()
+        self._mount_skills()
+
+    def _venv_scripts(self) -> Path:
+        return self.venv / ("Scripts" if os.name == "nt" else "bin")
+
+    def _venv_python(self) -> Path:
+        return self._venv_scripts() / ("python.exe" if os.name == "nt" else "python")
+
+    def _ensure_venv(self):
+        self.venv = self.workspace / ".venv"
+        python = self._venv_python()
+        if not python.is_file():
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "venv", str(self.venv)],
+                    check=True,
+                    capture_output=True,
+                    timeout=120,
+                )
+            except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                raise ToolError(f"Could not create workspace venv: {error}") from error
+        if not self._venv_python().is_file():
+            raise ToolError("Workspace venv is missing a python executable")
+
+    def _mount_skills(self):
+        if not self.skills_root:
+            return
+        mounted = skillkit.mount_playwright(self.skills_root, self._venv_python())
+        if not mounted:
+            return
+        self.browsers_path = Path(mounted["browsers_path"])
+        self.skills_available.append(mounted)
+
+    def promote_skills(self):
+        """Persist Playwright browsers acquired in this workspace into the skill cache."""
+        if not self.skills_root:
+            return None
+        source = self.workspace / ".pw-browsers"
+        if not source.is_dir() or not any(source.iterdir()):
+            return None
+        version = skillkit.playwright_version(self._venv_python())
+        return skillkit.promote_playwright(self.skills_root, source, version)
+
+    def _seed(self):
+        total = 0
+        for source in self.policy.workspace["seed"]:
+            if source.is_file():
+                total += source.stat().st_size
+            else:
+                total += sum(item.stat().st_size for item in source.rglob("*") if item.is_file())
+            if total > FIXTURE_LIMIT:
+                raise ToolError("Seeded files exceed the size limit")
+            if source.is_file():
+                shutil.copy2(source, self.workspace / source.name)
+                continue
+            if source.name == "fixtures":
+                for item in source.iterdir():
+                    destination = self.workspace / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, destination, dirs_exist_ok=True, symlinks=False)
+                    else:
+                        shutil.copy2(item, destination)
+            else:
+                # product and product-faulty both land as workspace/product so PYTHONPATH stays stable
+                name = "product" if source.name.startswith("product") else source.name
+                destination = self.workspace / name
+                if destination.exists():
+                    shutil.rmtree(destination) if destination.is_dir() else destination.unlink()
+                shutil.copytree(source, destination, symlinks=False)
 
     def call(self, phase: str, tool: str, args: dict, **context) -> tuple[str, dict]:
         started = time.time()
@@ -222,128 +324,133 @@ class Toolbox:
             except TypeError as error:
                 raise ToolError(f"Invalid arguments for {tool}: {error}") from error
         except ToolError as error:
-            self.recorder.record(phase=phase, tool=tool, args=args, error=str(error),
-                                 started=started, seconds=round(time.time() - started, 3), **context)
+            self.recorder.record(
+                phase=phase,
+                tool=tool,
+                args=args,
+                error=str(error),
+                started=started,
+                seconds=round(time.time() - started, 3),
+                **context,
+            )
             raise
-        call_id = self.recorder.record(phase=phase, tool=tool, args=args, result=result,
-                                       started=started, seconds=round(time.time() - started, 3), **context)
+        call_id = self.recorder.record(
+            phase=phase,
+            tool=tool,
+            args=args,
+            result=result,
+            started=started,
+            seconds=round(time.time() - started, 3),
+            **context,
+        )
         return call_id, result
 
-    def run_process(self, args, stdin_fixture=None):
-        process = self.policy.process
-        if (not isinstance(args, list) or len(args) > 16
-                or any(not isinstance(arg, str) or len(arg) > 500 or "\x00" in arg for arg in args)):
-            raise ToolError("args must be at most 16 strings")
-        with tempfile.TemporaryDirectory(prefix="specai-") as work:
-            workdir = Path(work).resolve()
-            if process["fixtures"]:
-                total = sum(item.stat().st_size for item in process["fixtures"].rglob("*") if item.is_file())
-                if total > FIXTURE_LIMIT:
-                    raise ToolError("Fixture directory exceeds the size limit")
-                shutil.copytree(process["fixtures"], workdir, dirs_exist_ok=True, symlinks=False)
-            data = None
-            if stdin_fixture is not None:
-                source = _inside(workdir, stdin_fixture)
-                if not source.is_file():
-                    raise ToolError(f"stdin_fixture not found: {stdin_fixture}")
-                data = source.read_bytes()
-            env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT")
-                   if key in os.environ}
-            env.update(HOME=work, USERPROFILE=work, TEMP=work, TMP=work,
-                       PYTHONIOENCODING="utf-8", PYTHONUTF8="1", **process["env"])
-            try:
-                completed = subprocess.run(
-                    [*process["command"], *args], cwd=workdir, env=env, input=data,
-                    stdin=None if data is not None else subprocess.DEVNULL,
-                    capture_output=True, timeout=process["timeout"], shell=False,
-                )
-            except subprocess.TimeoutExpired as error:
-                raise ToolError(f"Process timed out after {process['timeout']} s") from error
-            except OSError as error:
-                raise ToolError(f"Process could not start: {error}") from error
+    def run_shell(self, command, env=None):
+        if not isinstance(command, str) or not command.strip() or len(command) > SHELL_LIMIT or "\x00" in command:
+            raise ToolError(f"command must be a non-empty string of at most {SHELL_LIMIT} characters")
+        extra = {}
+        if env is not None:
+            if not isinstance(env, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str) for key, value in env.items()
+            ):
+                raise ToolError("env must map names to strings")
+            if len(env) > 40:
+                raise ToolError("env may have at most 40 entries")
+            extra = dict(env)
+        base = {
+            key: os.environ[key]
+            for key in (
+                "SystemRoot",
+                "WINDIR",
+                "SYSTEMDRIVE",
+                "PATH",
+                "PATHEXT",
+                "COMSPEC",
+                "HOME",
+                "USERPROFILE",
+                "TEMP",
+                "TMP",
+                "TERM",
+            )
+            if key in os.environ
+        }
+        scripts = str(self._venv_scripts())
+        path = scripts + os.pathsep + base.get("PATH", "")
+        base.update(
+            PATH=path,
+            VIRTUAL_ENV=str(self.venv),
+            PYTHONIOENCODING="utf-8",
+            PYTHONUTF8="1",
+            PLAYWRIGHT_BROWSERS_PATH=str(self.browsers_path),
+            **extra,
+        )
+        # Keep venv first even if the caller overwrote PATH
+        if "PATH" in extra:
+            base["PATH"] = scripts + os.pathsep + extra["PATH"]
+        timeout = (
+            self.policy.workspace["install_timeout"]
+            if is_install_command(command)
+            else self.policy.workspace["timeout"]
+        )
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=self.workspace,
+                env=base,
+                shell=True,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ToolError(f"Shell timed out after {timeout} s") from error
+        except OSError as error:
+            raise ToolError(f"Shell could not start: {error}") from error
         stdout, out_cut = _text(completed.stdout)
         stderr, err_cut = _text(completed.stderr)
-        result = {"exit_code": completed.returncode, "stdout": stdout, "stderr": stderr}
+        result = {"exit_code": completed.returncode, "stdout": stdout, "stderr": stderr, "evidence": None}
+        evidence = parse_evidence(stdout)
+        if evidence is not None:
+            result["evidence"] = evidence
         if out_cut or err_cut:
             result["truncated"] = True
+        if (
+            is_install_command(command)
+            and completed.returncode == 0
+            and "playwright" in command.lower()
+            and "install" in command.lower()
+        ):
+            self.promote_skills()
         return result
 
+    def write_file(self, path, content):
+        if not isinstance(content, str) or len(content) > BODY_LIMIT:
+            raise ToolError(f"content must be a string of at most {BODY_LIMIT} characters")
+        target = _inside(self.workspace, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = content.encode("utf-8")
+        target.write_bytes(data)
+        return {"path": Path(path).as_posix(), "bytes": len(data)}
+
     def read_file(self, path):
-        root = self.policy.files["root"]
-        target = _inside(root, path)
+        target = _inside(self.workspace, path)
         if not target.is_file():
             raise ToolError(f"Not a file: {path}")
         with target.open("rb") as stream:
             data = stream.read(BODY_LIMIT + 1)
         content, cut = _text(data[:BODY_LIMIT])
-        result = {"content": content, "size": target.stat().st_size,
-                  "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+        result = {
+            "content": content,
+            "size": target.stat().st_size,
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        }
         if cut or len(data) > BODY_LIMIT:
             result["truncated"] = True
         return result
 
     def list_files(self, path="."):
-        root = self.policy.files["root"]
-        target = _inside(root, path)
+        target = _inside(self.workspace, path)
         if not target.is_dir():
             raise ToolError(f"Not a directory: {path}")
         entries = sorted(item.name + ("/" if item.is_dir() else "") for item in target.iterdir())
         return {"entries": entries[:200]}
-
-    def sqlite_query(self, sql):
-        if not isinstance(sql, str) or not sql.strip() or len(sql) > 4000:
-            raise ToolError("Expected one SQL statement of at most 4000 characters")
-        allowed = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
-
-        def authorize(action, first, second, database, source):
-            if action == sqlite3.SQLITE_READ and database not in {"main", None}:
-                return sqlite3.SQLITE_DENY
-            if action == sqlite3.SQLITE_FUNCTION and (second or "").lower() in {
-                "load_extension", "readfile", "writefile", "edit",
-            }:
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY
-
-        uri = self.policy.sqlite["database"].as_uri() + "?mode=ro"
-        try:
-            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
-                db.execute("PRAGMA query_only=ON")
-                db.execute("PRAGMA trusted_schema=OFF")
-                db.set_authorizer(authorize)
-                deadline = time.monotonic() + 3
-                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                cursor = db.execute(sql)
-                if not cursor.description:
-                    raise ToolError("The statement returned no result set")
-                rows = cursor.fetchmany(201)
-        except sqlite3.Error as error:
-            raise ToolError(f"SQLite error: {error}") from error
-        if len(rows) > 200:
-            raise ToolError("Query returned more than 200 rows")
-        values = [[value.hex() if isinstance(value, bytes) else value for value in row] for row in rows]
-        return {"columns": [column[0] for column in cursor.description], "rows": values}
-
-    def http_request(self, method, path, body=None):
-        http = self.policy.http
-        if method not in http["methods"]:
-            raise ToolError(f"HTTP method {method} is not permitted")
-        if not isinstance(path, str) or len(path) > 512 or not HTTP_PATH.fullmatch(path) or path.startswith("//"):
-            raise ToolError("path must be an absolute local path with an optional query string")
-        if body is not None and (not isinstance(body, str) or len(body) > 10_000):
-            raise ToolError("body must be a string of at most 10000 characters")
-        headers = {"Accept": "application/json, text/plain, */*"}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        try:
-            with closing(http.client.HTTPConnection(http["host"], http["port"], timeout=5)) as connection:
-                connection.request(method, path, body=body.encode() if body is not None else None, headers=headers)
-                response = connection.getresponse()
-                raw = response.read(BODY_LIMIT + 1)
-                status, content_type = response.status, response.headers.get_content_type()
-        except (OSError, http.client.HTTPException) as error:
-            raise ToolError(f"HTTP request failed: {error}") from error
-        text, cut = _text(raw[:BODY_LIMIT], BODY_LIMIT)
-        result = {"status": status, "content_type": content_type, "body": text}
-        if cut or len(raw) > BODY_LIMIT:
-            result["truncated"] = True
-        return result

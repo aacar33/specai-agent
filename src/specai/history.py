@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from .results import case_log
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, target TEXT NOT NULL, command TEXT NOT NULL, mode TEXT NOT NULL,
@@ -91,8 +93,15 @@ class Journal:
                 db.execute(
                     """INSERT INTO cases VALUES (?, ?, ?, ?, 'RUNNING', ?, NULL, ?, ?)
                        ON CONFLICT(run_id, phase, case_id) DO NOTHING""",
-                    (self.id, phase, case_id, payload.get("requirement", case_id), at,
-                     json.dumps(payload, ensure_ascii=False, default=str), f"logs/{case_id}.jsonl"),
+                    (
+                        self.id,
+                        phase,
+                        case_id,
+                        payload.get("requirement", case_id),
+                        at,
+                        json.dumps(payload, ensure_ascii=False, default=str),
+                        case_log(phase, case_id),
+                    ),
                 )
             elif case_id and kind == "case_end":
                 status = payload.get("status", "ERROR")
@@ -104,11 +113,26 @@ class Journal:
                 if updated.rowcount == 0:
                     db.execute(
                         "INSERT INTO cases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (self.id, phase, case_id, payload.get("requirement", case_id), status, at, at,
-                         json.dumps(payload, ensure_ascii=False, default=str), f"logs/{case_id}.jsonl"),
+                        (
+                            self.id,
+                            phase,
+                            case_id,
+                            payload.get("requirement", case_id),
+                            status,
+                            at,
+                            at,
+                            json.dumps(payload, ensure_ascii=False, default=str),
+                            case_log(phase, case_id),
+                        ),
                     )
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
         with (self.output / "run.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            stream.write(line)
+        if case_id:
+            path = self.output / case_log(phase, case_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
 
     def trace(self, kind, phase, message, case_id, detail):
         self.event(kind, phase, message, case_id, detail)

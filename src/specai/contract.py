@@ -39,8 +39,6 @@ def load_contract(path: Path) -> Contract:
         raise ContractError("The contract needs requirement bullets such as '- CART-01. ...'")
     if len(requirements) != len(entries):
         raise ContractError("Requirement IDs must be unique")
-    if len(requirements) > 30:
-        raise ContractError("A contract may define at most 30 requirements")
     blocks = ACCESS_BLOCK.findall(text)
     if len(blocks) != 1:
         raise ContractError("The contract needs exactly one ```access JSON block")

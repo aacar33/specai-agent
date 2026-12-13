@@ -6,21 +6,20 @@ Target ID: wordtool
 
 wordtool is a small command-line utility that summarizes and transforms UTF-8 text files.
 Writers use it to check the length of a document before submitting it. The fixture
-`sample.txt` contains three lines of plain text.
+`sample.txt` contains three lines of plain text. The package lives under `product/`.
+Run it with `python -m wordtool` and `PYTHONPATH=product`.
 
 ## Access
 
 ```access
 {
   "vars": {"PRODUCT": "./product"},
-  "process": {
-    "command": ["python", "-m", "wordtool"],
-    "env": {"PYTHONPATH": "${PRODUCT}"},
-    "fixtures": "./fixtures",
-    "timeout_seconds": 10
+  "workspace": {
+    "network": false,
+    "timeout_seconds": 30,
+    "seed": ["./fixtures", "${PRODUCT}"]
   },
-  "files": {"root": "./fixtures"},
-  "budget": {"probe_calls": 8, "test_steps": 4, "scenarios_per_requirement": 2}
+  "budget": {"probe_calls": 8, "test_steps": 6, "scenarios_per_requirement": 2}
 }
 ```
 

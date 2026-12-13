@@ -6,15 +6,21 @@ Target ID: inventory-api
 
 The inventory API reports stock levels for a small hardware store. The shop's ordering
 screen reads it to decide which parts to reorder. Start it with
-`python examples/inventory-api/server.py --port 18080`.
+`python examples/inventory-api/server.py --port 18080`. Probe and test it with shell
+helpers (for example curl or a short Python script) against `http://127.0.0.1:18080`.
+Helpers should print JSON evidence for assertions.
 
 ## Access
 
 ```access
 {
   "vars": {"PORT": "18080"},
-  "http": {"origin": "http://127.0.0.1:${PORT}", "methods": ["GET"]},
-  "budget": {"probe_calls": 8, "test_steps": 3, "scenarios_per_requirement": 2}
+  "workspace": {
+    "network": true,
+    "timeout_seconds": 60,
+    "seed": []
+  },
+  "budget": {"probe_calls": 12, "test_steps": 8, "scenarios_per_requirement": 2}
 }
 ```
 
