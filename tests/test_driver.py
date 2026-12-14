@@ -173,7 +173,6 @@ def test_fill_ignores_placeholder_key_values():
     assert page.pressed == []
 
 
-
 def test_a_recycled_id_does_not_override_the_named_control():
     page = _Page(
         controls_from_rows(
