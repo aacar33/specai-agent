@@ -9,3 +9,4 @@ runs/
 .ruff_cache/
 specai.local.json
 *.db
+examples/git-status/fixture/

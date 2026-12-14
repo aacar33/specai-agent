@@ -68,6 +68,8 @@ class _Page:
     def __init__(self, controls, texts=None):
         self.snapshot = Snapshot("http://example", "Demo", list(texts or []), controls)
         self.clicked = []
+        self.filled = []
+        self.pressed = []
 
     def click(self, control_id):
         self.clicked.append(control_id)
@@ -80,6 +82,7 @@ class _Page:
         return self.snapshot
 
     def fill(self, control_id, value):
+        self.filled.append((control_id, value))
         controls = []
         for item in self.snapshot.controls:
             if item.id == control_id:
@@ -92,7 +95,82 @@ class _Page:
         return self.snapshot
 
     def press(self, control_id, key):
+        self.pressed.append((control_id, key))
         return self.snapshot
+
+
+def test_fill_with_a_key_presses_that_key():
+    page = _Page(
+        controls_from_rows(
+            [
+                {"id": "n1", "role": "textbox", "name": "What needs to be done?", "element_id": ""},
+            ]
+        )
+    )
+    result = run_steps(
+        page,
+        [
+            {
+                "op": "fill",
+                "id": "n1",
+                "role": "textbox",
+                "name": "What needs to be done?",
+                "value": "Buy milk",
+                "key": "Enter",
+            },
+            {
+                "op": "check",
+                "read": "texts",
+                "role": "",
+                "name": "",
+                "compare": "contains",
+                "expected": "Form submitted",
+                "clause": "C1",
+                "quote": "shows",
+                "basis": "literal",
+            },
+        ],
+    )
+    assert result["status"] == "PASS"
+    assert page.filled == [("n1", "Buy milk")]
+    assert page.pressed == [("n1", "Enter")]
+
+
+def test_fill_ignores_placeholder_key_values():
+    page = _Page(
+        controls_from_rows(
+            [
+                {"id": "n1", "role": "textbox", "name": "Text input", "element_id": ""},
+            ]
+        )
+    )
+    result = run_steps(
+        page,
+        [
+            {
+                "op": "fill",
+                "id": "n1",
+                "role": "textbox",
+                "name": "Text input",
+                "value": "Codex sample",
+                "key": "value",
+            },
+            {
+                "op": "check",
+                "read": "texts",
+                "role": "",
+                "name": "",
+                "compare": "contains",
+                "expected": "Form submitted",
+                "clause": "C1",
+                "quote": "shows",
+                "basis": "literal",
+            },
+        ],
+    )
+    assert result["status"] == "PASS"
+    assert page.filled == [("n1", "Codex sample")]
+    assert page.pressed == []
 
 
 def test_a_recycled_id_does_not_override_the_named_control():

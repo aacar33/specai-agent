@@ -18,13 +18,18 @@ $env:PYTHONPATH="src"
 python -m specai check contract.md
 ```
 
-Pull requests are gated by GitHub Actions (`.github/workflows/ci.yml`): Ruff format, Ruff lint, and the unit test suite. A failing check blocks merge when branch protection requires the `Ruff + unit tests` check.
+Pull requests are gated by GitHub Actions (`.github/workflows/ci.yml`): separate **Ruff** and **Unit tests** checks. Both must pass when branch protection requires them.
+
+After `python -m pip install -e ".[dev]"`, install the git hooks once so Ruff runs before each commit:
+
+```powershell
+python -m pre_commit install
+```
 
 Locally:
 
 ```powershell
-python -m ruff format --check .
-python -m ruff check .
+python -m pre_commit run --all-files
 python -m pytest -q
 ```
 
