@@ -501,6 +501,9 @@ def run_steps(session: Session, steps: list[dict]) -> dict:
                     session.click(control.id)
                 elif op == "fill":
                     session.fill(control.id, str(step.get("value") or ""))
+                    key = str(step.get("key") or "").strip()
+                    if key in PRESS_KEYS or len(key) == 1:
+                        session.press(control.id, key)
                 else:
                     session.press(control.id, str(step.get("key") or ""))
             except DriverError as error:
@@ -593,6 +596,9 @@ def advance_page(url: str, steps: list[dict]) -> dict:
                     session.click(control.id)
                 elif op == "fill":
                     session.fill(control.id, str(step.get("value") or ""))
+                    key = str(step.get("key") or "").strip()
+                    if key in PRESS_KEYS or len(key) == 1:
+                        session.press(control.id, key)
                 else:
                     session.press(control.id, str(step.get("key") or ""))
             except DriverError as error:
