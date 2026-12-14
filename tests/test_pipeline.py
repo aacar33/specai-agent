@@ -817,8 +817,11 @@ def test_shell_timeout_during_probe_continues_so_a_later_call_can_reach_the_prod
         turns["n"] += 1
         if turns["n"] == 1:
             return {
-                "reasoning": "start server",
-                "action": {"tool": "run_shell", "args": {"command": "python server.py --port 18080"}},
+                "reasoning": "slow helper",
+                "action": {
+                    "tool": "run_shell",
+                    "args": {"command": 'python -c "import time; time.sleep(30)"'},
+                },
             }
         return {
             "reasoning": "request items",
@@ -831,7 +834,7 @@ def test_shell_timeout_during_probe_continues_so_a_later_call_can_reach_the_prod
 
     def flaky(self, phase, tool, args, **context):
         command = args.get("command", "")
-        if tool == "run_shell" and "server.py" in command:
+        if tool == "run_shell" and "time.sleep" in command:
             raise ToolError("Shell timed out after 60 s")
         if tool == "run_shell" and "fetch.py" in command:
             return "c1", {"exit_code": 0, "stdout": '[{"sku":"A1"}]', "stderr": "", "evidence": [{"sku": "A1"}]}

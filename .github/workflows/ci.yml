@@ -11,10 +11,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality:
-    name: Ruff + unit tests
+  ruff:
+    name: Ruff
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -33,6 +33,23 @@ jobs:
 
       - name: Ruff lint
         run: python -m ruff check .
+
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package and tools
+        run: python -m pip install -e ".[dev]"
 
       - name: Unit tests
         run: python -m pytest -q --tb=short -p no:cacheprovider
