@@ -78,9 +78,7 @@ def test_process_start_only_is_not_a_product_response(make_loop, tmp_path, monke
     assert not process_start_only(
         "python -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:18080/items').read().decode())\""
     )
-    refused = probe_action_problems(
-        {"tool": "run_shell", "args": {"command": "python server.py --port 18080"}}
-    )
+    refused = probe_action_problems({"tool": "run_shell", "args": {"command": "python server.py --port 18080"}})
     assert refused and "only starts a process" in refused[0]
 
     contract = tmp_path / "contract.md"
@@ -803,9 +801,7 @@ def test_unreachable_product_stops_before_a_plan(make_loop, tmp_path, monkeypatc
     assert [phase for _, phase, _ in script.phases] == ["probe"]
 
 
-def test_shell_timeout_during_probe_continues_so_a_later_call_can_reach_the_product(
-    make_loop, tmp_path, monkeypatch
-):
+def test_shell_timeout_during_probe_continues_so_a_later_call_can_reach_the_product(make_loop, tmp_path, monkeypatch):
     from specai.policy import Toolbox, ToolError
 
     contract = tmp_path / "contract.md"

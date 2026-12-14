@@ -3217,9 +3217,7 @@ class Loop:
                     + json.dumps(brief, ensure_ascii=False, default=str)
                 )
                 try:
-                    result = self.client_call(
-                        client, phase, short_prompt, schema, 900, {"scenario": scenario["id"]}
-                    )
+                    result = self.client_call(client, phase, short_prompt, schema, 900, {"scenario": scenario["id"]})
                 except MODEL_FAILURES as retry_error:
                     failed_items = [item for item in execution["assertions"] if not item["passed"]]
                     assertion = failed_items[0]["number"] if failed_items else 0
