@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -40,7 +41,6 @@ INSTALLISH = re.compile(
 )
 VARIABLE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 UNREACHABLE_PREFIXES = (
-    "Shell timed out",
     "Shell could not start",
     "HTTP request failed",
     "Process could not start",
@@ -152,11 +152,102 @@ def product_shell_call(command: str, result: dict | None) -> bool:
     return True
 
 
+def process_start_only(command: str) -> bool:
+    """True when the command only launches a long-lived process, with no product request."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    lower = command.lower()
+    starters = ("server.py", "uvicorn ", "gunicorn ", "http.server", "nohup ")
+    if not any(token in lower for token in starters):
+        return False
+    requestors = (
+        "curl ",
+        "curl.exe",
+        "urllib",
+        "requests.",
+        "http.client",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "wget ",
+        "fetch(",
+    )
+    return not any(token in lower for token in requestors)
+
+
 def helper_crashed(result: dict | None) -> bool:
     """True when a helper died with a Python traceback instead of returning product output."""
     if not isinstance(result, dict):
         return False
     return "Traceback (most recent call last):" in str(result.get("stderr") or "")
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Stop a shell process and any children it started."""
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _run_shell(command: str, *, cwd: Path, env: dict, timeout: float) -> subprocess.CompletedProcess:
+    """Run a shell command with a hard timeout that also stops child processes.
+
+    On Windows, ``subprocess.run(..., timeout=...)`` with ``shell=True`` only kills
+    ``cmd.exe``. Long-lived children that keep stdout/stderr open (for example a
+    foreground HTTP server) leave ``communicate()`` blocked forever. Kill the
+    process tree first so the pipes close and the timeout can surface.
+    """
+    kwargs: dict = {
+        "args": command,
+        "cwd": cwd,
+        "env": env,
+        "shell": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(**kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        _kill_process_tree(proc.pid)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Detached children (for example `start /b`) can keep the pipes open
+            # after the shell is gone. Closing the pipes unblocks communicate.
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=2)
+            except Exception:
+                stdout, stderr = error.output or b"", error.stderr or b""
+        raise subprocess.TimeoutExpired(error.cmd, timeout, output=stdout, stderr=stderr) from None
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 class Policy:
@@ -393,15 +484,7 @@ class Toolbox:
             else self.policy.workspace["timeout"]
         )
         try:
-            completed = subprocess.run(
-                command,
-                cwd=self.workspace,
-                env=base,
-                shell=True,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=timeout,
-            )
+            completed = _run_shell(command, cwd=self.workspace, env=base, timeout=timeout)
         except subprocess.TimeoutExpired as error:
             raise ToolError(f"Shell timed out after {timeout} s") from error
         except OSError as error:

@@ -30,6 +30,95 @@ def test_windows_cmd_rejects_a_bash_heredoc():
     assert problems and problems[0].startswith("Step 1:")
 
 
+def test_windows_cmd_rejects_bash_backgrounding():
+    from specai.agent import windows_shell_problems
+
+    message = windows_shell_problems("python server.py --port 18080 &", windows=True)[0]
+    assert "already-listening" in message and "start /b" in message
+    assert "process control" in windows_shell_problems("nohup python server.py --port 18080", windows=True)[0]
+    assert "process control" in windows_shell_problems("start /b python server.py --port 18080", windows=True)[0]
+    assert windows_shell_problems("python server.py --port 18080", windows=True) == []
+    assert windows_shell_problems("python server.py --port 18080 &", windows=False) == []
+
+
+def test_json_extract_rejects_curl_http_code_glued_onto_stdout():
+    from specai.agent import glued_json_stdout_problems
+
+    bad = {
+        "steps": [
+            {
+                "tool": "run_shell",
+                "args": {"command": 'curl -s -w "%{http_code}" http://127.0.0.1:18080/items'},
+            }
+        ],
+        "assertions": [
+            {
+                "step": 1,
+                "field": "stdout",
+                "extract": {"kind": "json_count", "arg": ""},
+                "compare": "equals",
+                "expected": 3,
+            }
+        ],
+    }
+    assert glued_json_stdout_problems(bad)
+    good = {
+        "steps": [{"tool": "run_shell", "args": {"command": "python fetch.py"}}],
+        "assertions": bad["assertions"],
+    }
+    assert glued_json_stdout_problems(good) == []
+
+
+def test_process_start_only_is_not_a_product_response(make_loop, tmp_path, monkeypatch):
+    from specai.agent import probe_action_problems
+    from specai.policy import Toolbox, process_start_only
+
+    assert process_start_only("python server.py --port 18080")
+    assert process_start_only("nohup python server.py --port 18080 > server.log 2>&1 & echo $!")
+    assert not process_start_only(
+        "python -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:18080/items').read().decode())\""
+    )
+    refused = probe_action_problems({"tool": "run_shell", "args": {"command": "python server.py --port 18080"}})
+    assert refused and "only starts a process" in refused[0]
+
+    contract = tmp_path / "contract.md"
+    contract.write_text(
+        "# Inventory\n\nTarget ID: inventory\n\n```access\n"
+        '{"workspace": {"network": true}}\n```\n\n'
+        "- INV-01. GET /items returns HTTP status 200.\n",
+        encoding="utf-8",
+    )
+    turns = {"n": 0}
+
+    def probe(prompt, schema, meta):
+        turns["n"] += 1
+        if turns["n"] == 1:
+            return {
+                "reasoning": "start",
+                "action": {"tool": "run_shell", "args": {"command": "python server.py --port 18080"}},
+            }
+        return {
+            "reasoning": "request",
+            "action": {"tool": "run_shell", "args": {"command": "python fetch.py"}},
+        }
+
+    script = Script(probe=probe)
+    loop, models = make_loop(script, contract)
+    original = Toolbox.call
+
+    def fake(self, phase, tool, args, **context):
+        command = args.get("command", "")
+        if tool == "run_shell" and "fetch.py" in command:
+            return "c2", {"exit_code": 0, "stdout": '[{"sku":"A1"}]', "stderr": "", "evidence": [{"sku": "A1"}]}
+        return original(self, phase, tool, args, **context)
+
+    monkeypatch.setattr(Toolbox, "call", fake)
+    with models.session("designer") as client:
+        loop.probe(client)
+    assert any("only starts a process" in item.get("error", "") for item in loop.probes)
+    assert any("Probing stops after this one call" in item["message"] for item in loop.decisions)
+
+
 def test_refused_scenarios_are_not_counted_as_planned():
     scenarios = [
         {"review": {"approved": True}, "final": {"status": "PASS"}},
@@ -483,6 +572,50 @@ def test_accept_plan_heals_a_joined_second_clause(make_loop, tmp_path):
     assert all(len(scenario["clauses"]) == 2 for scenario in loop.scenarios)
 
 
+def test_accept_plan_heals_global_clause_indexes_onto_local_numbers(make_loop, tmp_path):
+    contract = tmp_path / "contract.md"
+    contract.write_text(
+        "# Inventory\n\nTarget ID: inventory\n\n```access\n"
+        '{"workspace": {"network": true}}\n```\n\n'
+        "- INV-01. GET /items returns HTTP status 200 and a JSON array of 3 items.\n"
+        '- INV-02. GET /items/A1 returns a JSON object whose name is "Bolt" and whose qty is 40.\n'
+        '- INV-03. GET /items/ZZ returns HTTP status 404 with the JSON field error equal to "not found".\n',
+        encoding="utf-8",
+    )
+    loop, _ = make_loop(Script(), contract=contract)
+    problems = loop.accept_plan(
+        {
+            "requirements": [
+                {
+                    "requirement": "INV-01",
+                    "clauses": ["GET /items returns HTTP status 200", "a JSON array of 3 items"],
+                    "scenarios": [{"title": "List", "kind": "positive", "situation": "GET /items", "clauses": [1, 2]}],
+                },
+                {
+                    "requirement": "INV-02",
+                    "clauses": [
+                        'GET /items/A1 returns a JSON object whose name is "Bolt"',
+                        "whose qty is 40",
+                    ],
+                    # Model numbered clauses globally across requirements.
+                    "scenarios": [{"title": "A1", "kind": "positive", "situation": "GET /items/A1", "clauses": [3, 4]}],
+                },
+                {
+                    "requirement": "INV-03",
+                    "clauses": [
+                        "GET /items/ZZ returns HTTP status 404",
+                        'the JSON field error equal to "not found"',
+                    ],
+                    "scenarios": [{"title": "ZZ", "kind": "negative", "situation": "GET /items/ZZ", "clauses": [5, 6]}],
+                },
+            ]
+        }
+    )
+    assert problems == []
+    assert {scenario["id"] for scenario in loop.scenarios} == {"INV-01-S1", "INV-02-S1", "INV-03-S1"}
+    assert all(len(scenario["clauses"]) == 2 for scenario in loop.scenarios)
+
+
 def test_plan_repair_shows_the_requirement_and_the_contiguous_words(make_loop):
     seen = {}
 
@@ -659,13 +792,60 @@ def test_unreachable_product_stops_before_a_plan(make_loop, tmp_path, monkeypatc
 
     def fail(self, phase, tool, args, **context):
         if tool == "run_shell":
-            raise ToolError("Shell timed out after 60 s")
+            raise ToolError("HTTP request failed: connection refused")
         return original(self, phase, tool, args, **context)
 
     monkeypatch.setattr(Toolbox, "call", fail)
     with pytest.raises(ProbeError, match="could not reach the product"):
         loop.run()
     assert [phase for _, phase, _ in script.phases] == ["probe"]
+
+
+def test_shell_timeout_during_probe_continues_so_a_later_call_can_reach_the_product(make_loop, tmp_path, monkeypatch):
+    from specai.policy import Toolbox, ToolError
+
+    contract = tmp_path / "contract.md"
+    contract.write_text(
+        "# Inventory\n\nTarget ID: inventory\n\n```access\n"
+        '{"workspace": {"network": true}}\n```\n\n'
+        "- INV-01. GET /items returns HTTP status 200.\n",
+        encoding="utf-8",
+    )
+    turns = {"n": 0}
+
+    def probe(prompt, schema, meta):
+        turns["n"] += 1
+        if turns["n"] == 1:
+            return {
+                "reasoning": "slow helper",
+                "action": {
+                    "tool": "run_shell",
+                    "args": {"command": 'python -c "import time; time.sleep(30)"'},
+                },
+            }
+        return {
+            "reasoning": "request items",
+            "action": {"tool": "run_shell", "args": {"command": "python fetch.py"}},
+        }
+
+    script = Script(probe=probe)
+    loop, models = make_loop(script, contract)
+    original = Toolbox.call
+
+    def flaky(self, phase, tool, args, **context):
+        command = args.get("command", "")
+        if tool == "run_shell" and "time.sleep" in command:
+            raise ToolError("Shell timed out after 60 s")
+        if tool == "run_shell" and "fetch.py" in command:
+            return "c1", {"exit_code": 0, "stdout": '[{"sku":"A1"}]', "stderr": "", "evidence": [{"sku": "A1"}]}
+        return original(self, phase, tool, args, **context)
+
+    monkeypatch.setattr(Toolbox, "call", flaky)
+    with models.session("designer") as client:
+        loop.probe(client)
+    assert any(item.get("error", "").startswith("Shell timed out") for item in loop.probes)
+    assert any("result" in item for item in loop.probes)
+    assert any("Probing stops after this one call" in item["message"] for item in loop.decisions)
 
 
 def test_install_timeout_during_probe_is_not_product_unreachable(make_loop, tmp_path, monkeypatch):
@@ -2418,6 +2598,29 @@ def test_triage_cut_off_by_length_does_not_claim_a_product_defect(make_loop):
     assert loop.scenarios[0]["final"]["category"] == "uncertain"
     assert loop.scenarios[0]["final"].get("triage_incomplete") is True
     assert verdicts(requirements)["WT-01"] == "INCONCLUSIVE"
+
+
+def test_triage_retries_once_with_a_shorter_brief_after_length_cutoff(make_loop):
+    from specai.llm import ModelError
+
+    calls = {"n": 0}
+
+    def triage(prompt, schema, meta):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ModelError(
+                "healer output ended with length during triage. The answer was cut off before it finished "
+                "after 900 completion tokens (max_tokens=900). Return one shorter complete answer."
+            )
+        assert "Return one short JSON object only" in prompt
+        assert "Do not restate the evidence" in prompt
+        return {"category": "test_error", "assertion": 1, "reason": "Wrong field"}
+
+    loop, _ = make_loop(Script(triage=triage), variables={"PRODUCT": "./product-faulty"})
+    loop.run()
+    assert calls["n"] == 2
+    assert loop.scenarios[0]["triage"]["category"] == "test_error"
+    assert loop.scenarios[0]["triage"].get("incomplete") is not True
 
 
 def test_same_setup_catalogue_scenarios_must_be_combined():

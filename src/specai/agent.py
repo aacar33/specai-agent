@@ -27,7 +27,14 @@ from .page_memory import (
     snapshot_fingerprint,
 )
 from .plan_cache import load_approved_plan, save_approved_plan
-from .policy import TOOL_FIELDS, ToolError, helper_crashed, is_install_command, product_shell_call
+from .policy import (
+    TOOL_FIELDS,
+    ToolError,
+    helper_crashed,
+    is_install_command,
+    process_start_only,
+    product_shell_call,
+)  # process_start_only also used in probe_action_problems
 from .report import scenario_description
 
 SCALAR = {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "number"}, {"type": "boolean"}, {"type": "null"}]}
@@ -41,7 +48,9 @@ class ProbeError(RuntimeError):
 
 MODEL_FAILURES = (ModelError, KeyError, TypeError, ValueError)
 UNREACHABLE = (
-    "Shell timed out",
+    # Shell timed out is not here: a timeout often means a long-lived child was
+    # started in the foreground, not that the product is unreachable. Probing
+    # continues so a later call can talk to an already-listening server.
     "Shell could not start",
     "HTTP request failed",
     "Process could not start",
@@ -719,11 +728,27 @@ def windows_shell_problems(command: str, *, windows: bool | None = None) -> list
         windows = os.name == "nt"
     if not windows or not isinstance(command, str):
         return []
+    stripped = command.strip()
     if "<<" in command or "$(" in command or "`" in command or "\n" in command:
         return [
             "The workspace shell is Windows cmd and runs one line. "
             "Do not use a bash heredoc (<<), command substitution, or a multi-line command. "
             "write_file the script as a .py file, then run_shell python that file."
+        ]
+    lower = stripped.lower()
+    # Trailing & / nohup / $! are bash. `start /b` detaches a child that keeps
+    # stdout pipes open and wedges the workspace timeout.
+    if (
+        stripped.endswith("&")
+        or "nohup " in lower
+        or "$!" in command
+        or lower.startswith("start /b ")
+        or " start /b " in f" {lower} "
+    ):
+        return [
+            "The workspace shell is Windows cmd: trailing &, nohup, $!, and start /b are process control. "
+            "Prefer talking to an already-listening server. "
+            "Do not start a long-lived server from run_shell."
         ]
     return []
 
@@ -739,6 +764,12 @@ def probe_action_problems(action):
         problems = windows_shell_problems(command)
         if problems:
             return problems
+        if isinstance(command, str) and process_start_only(command):
+            return [
+                "This command only starts a process; it is not a product response. "
+                "Call the already-listening product instead (for example curl or a short "
+                "Python helper that prints the response)."
+            ]
     content = None
     if tool == "write_file":
         path = args.get("path") or ""
@@ -917,6 +948,35 @@ def shell_command_problems(test) -> list[str]:
             continue
         command = (step.get("args") or {}).get("command")
         problems.extend(f"Step {index}: {item}" for item in windows_shell_problems(command))
+    return problems
+
+
+def glued_json_stdout_problems(test) -> list[str]:
+    """Refuse JSON extracts on stdout when the shell command appends a non-JSON suffix."""
+    problems = []
+    steps = test.get("steps") or []
+    for assertion in test.get("assertions") or []:
+        field = assertion.get("field")
+        extract = assertion.get("extract") or {}
+        if field != "stdout" or extract.get("kind") not in {"json_count", "json_pointer"}:
+            continue
+        try:
+            step_index = int(assertion.get("step") or 0) - 1
+        except (TypeError, ValueError):
+            continue
+        if step_index < 0 or step_index >= len(steps):
+            continue
+        step = steps[step_index]
+        if step.get("tool") != "run_shell":
+            continue
+        command = str((step.get("args") or {}).get("command") or "")
+        lower = command.lower()
+        if "http_code" in lower or "%{http_code}" in command:
+            problems.append(
+                "stdout JSON extracts need pure JSON. Do not append an HTTP status onto stdout "
+                "(for example curl -w %{http_code}). Print status and body via an evidence JSON object."
+            )
+            break
     return problems
 
 
@@ -1122,8 +1182,10 @@ class Loop:
             "Observes exit_code, stdout, stderr, and evidence (a JSON object when stdout is JSON or contains "
             '{"evidence": {...}}).'
             + (
-                " The shell is Windows cmd: one line, no bash heredocs (<<), $(...), or backticks. "
-                "write_file a .py file, then run_shell python that file."
+                " The shell is Windows cmd: one line, no bash heredocs (<<), $(...), backticks, "
+                "or trailing & for backgrounding. Prefer an already-listening server; use "
+                "Start-Process only when you must start one. write_file a .py file, then "
+                "run_shell python that file."
                 if os.name == "nt"
                 else ""
             ),
@@ -1402,6 +1464,15 @@ class Loop:
                         calls=self.probe_rows(),
                     )
                     continue
+                if process_start_only(command):
+                    self.note(
+                        "probe",
+                        "That call starts a process; it is not a product response. "
+                        "Request the product next (for example with curl or a short Python helper). "
+                        "Probing continues.",
+                        calls=self.probe_rows(),
+                    )
+                    continue
                 getattr(self.toolbox, "promote_skills", lambda: None)()
                 self.note(
                     "probe",
@@ -1535,8 +1606,10 @@ class Loop:
             "scenario: put those clauses together. Split only when a later outcome needs a different "
             "page or a different terminal state. When a later outcome depends on an earlier one, state "
             "that earlier outcome in the situation and prove only the later clauses in that scenario. "
-            "A scenario states the situation to create and lists the clause numbers it proves. Every "
-            "clause must be proved by at least one scenario. Do not invent behaviour.\n\n"
+            "A scenario states the situation to create and lists the clause numbers it proves. Clause "
+            "numbers are local to that requirement and start at 1 (the first clause of INV-02 is 1, "
+            "not a global index across requirements). Every clause must be proved by at least one "
+            "scenario. Do not invent behaviour.\n\n"
             "The interface below shows how to call the product and where outcomes appear. A value the "
             "product returned during the probe is what it did once, which may be wrong. Each expected value "
             "and each scenario outcome comes from the requirement text.\n\n"
@@ -1701,6 +1774,11 @@ class Loop:
             covered, count = set(), 0
             for index, draft in enumerate(item["scenarios"], 1):
                 references = list(dict.fromkeys(numbered[n]["id"] for n in draft["clauses"] if n in numbered))
+                if not references and numbered:
+                    # Heal global-style indexes (3,4 for the second requirement) onto local 1..N.
+                    local_count = len(numbered)
+                    remapped = [((int(n) - 1) % local_count) + 1 for n in draft["clauses"] if isinstance(n, int)]
+                    references = list(dict.fromkeys(numbered[n]["id"] for n in remapped if n in numbered))
                 if not references:
                     problems.append(f"{key} scenario {index} proves no valid clause")
                     continue
@@ -1782,6 +1860,7 @@ class Loop:
         problems.extend(quoted_expectation_problems(test, self.clause_quotes(scenario)))
         problems.extend(conflicting_observation_problems(test))
         problems.extend(shell_command_problems(test))
+        problems.extend(glued_json_stdout_problems(test))
         problems.extend(helper_syntax_problems(test))
         problems.extend(hardcoded_evidence_problems(test))
         return problems
@@ -3119,18 +3198,40 @@ class Loop:
         except MODEL_FAILURES as error:
             message = str(error)
             if "ended with length" in message or "cut off before it finished" in message:
-                failed_items = [item for item in execution["assertions"] if not item["passed"]]
-                assertion = failed_items[0]["number"] if failed_items else 0
-                return {
-                    "category": "uncertain",
-                    "assertion": assertion,
-                    "incomplete": True,
-                    "reason": (
-                        "Triage was cut off before it finished; the execution FAIL stands without a "
-                        "settled cause. " + message
-                    ),
+                # Keep the 900-token cap; retry once with a shorter brief instead of giving up.
+                brief = {
+                    "requirement": evidence["requirement"],
+                    "execution_error": evidence["execution_error"],
+                    "assertions": [
+                        {
+                            key: item.get(key)
+                            for key in ("number", "field", "compare", "expected", "actual", "passed", "error")
+                        }
+                        for item in evidence["assertions"]
+                    ],
                 }
-            return {"category": "uncertain", "assertion": 0, "reason": f"Triage failed: {error}"}
+                short_prompt = (
+                    "A test failed. Return one short JSON object only (category, assertion, reason). "
+                    "product_defect, test_error, or uncertain. Cite the failing assertion number, or 0 "
+                    "for an execution error. Do not restate the evidence.\n\n"
+                    + json.dumps(brief, ensure_ascii=False, default=str)
+                )
+                try:
+                    result = self.client_call(client, phase, short_prompt, schema, 900, {"scenario": scenario["id"]})
+                except MODEL_FAILURES as retry_error:
+                    failed_items = [item for item in execution["assertions"] if not item["passed"]]
+                    assertion = failed_items[0]["number"] if failed_items else 0
+                    return {
+                        "category": "uncertain",
+                        "assertion": assertion,
+                        "incomplete": True,
+                        "reason": (
+                            "Triage was cut off before it finished; the execution FAIL stands without a "
+                            "settled cause. " + str(retry_error)
+                        ),
+                    }
+            else:
+                return {"category": "uncertain", "assertion": 0, "reason": f"Triage failed: {error}"}
         failed = {item["number"] for item in execution["assertions"] if not item["passed"]}
         if result["category"] == "product_defect" and (
             execution["status"] != "FAIL" or result["assertion"] not in failed
@@ -3349,10 +3450,19 @@ class Loop:
 
     def repair_rejected_design(self):
         feedback = self.design_review.get("problems") or ["Design review rejected the plan"]
+        problems: list[str] = []
         with self.timed("designer"), self.models.session("designer") as designer:
-            self.plan_with_design_feedback(designer, feedback)
+            problems = self.plan_with_design_feedback(designer, feedback)
+            # One more pass when coverage is still incomplete.
+            if problems:
+                problems = self.plan_with_design_feedback(designer, problems)
+        if problems:
+            self.design_review = {"approved": False, "problems": problems, "source": "plan-repair"}
+            self.note("plan", "Plan still incomplete after design repair", remaining_problems=problems)
+            return False
         self.design_review = {"approved": True, "problems": [], "source": "plan-repair"}
         self.persist_approved_plan()
+        return True
 
     def stage_design_review(self):
         with self.timed("coder"), self.models.session("coder") as coder:
@@ -3361,8 +3471,7 @@ class Loop:
                 self.persist_approved_plan()
                 return True
         if self.scenarios:
-            self.repair_rejected_design()
-            return True
+            return self.repair_rejected_design()
         return False
 
     def page_memory_root(self):
@@ -3624,6 +3733,7 @@ class Loop:
                 if until == "design-review":
                     self.finalize_scenarios()
                     return self.verdicts()
+                # Code only the scenarios that exist; uncovered requirements stay inconclusive.
                 self.stage_code()
                 self.write_checkpoint("code")
             if until == "code":
@@ -3705,7 +3815,8 @@ class Loop:
             "exact contiguous quote from its requirement. Plan one scenario per distinct checkable "
             "outcome. Outcomes checked on the same page after the same setup belong in one scenario. "
             "Split only when a later outcome needs a different page or terminal state. A later "
-            "scenario may assume an earlier outcome in its situation. Do not invent behaviour.\n\n"
+            "scenario may assume an earlier outcome in its situation. Clause numbers are local to each "
+            "requirement and start at 1. Do not invent behaviour.\n\n"
             f"Contract:\n{self.contract.context}\n\n"
             f"Interface:\n{json.dumps(self.interface, ensure_ascii=False)}\n\n"
             + json.dumps({"problems": feedback, "previous": previous}, ensure_ascii=False)
@@ -3716,11 +3827,12 @@ class Loop:
         except MODEL_FAILURES as error:
             problems = [f"Plan repair after design review failed: {error}"]
             self.note("plan", "Plan repair after design review failed", error=str(error))
-            return
+            return problems
         for problem in problems:
             key = problem.split(" ", 1)[0]
             self.plan_gaps.setdefault(key if key in self.contract.requirements else "plan", []).append(problem)
         self.note("plan", "Plan revised after design review", remaining_problems=problems, design_feedback=feedback)
+        return problems
 
     def execute_drafts(self, drafted):
         with self.timed("execution"):

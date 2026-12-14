@@ -91,6 +91,12 @@ def extract(value, kind: str, arg: str):
         return _pointer(_json(value), arg)
     if kind == "json_count":
         target = _pointer(_json(value), arg)
+        # Helpers often embed a JSON array/object as a string field.
+        if isinstance(target, str):
+            try:
+                target = json.loads(target)
+            except json.JSONDecodeError:
+                pass
         if not isinstance(target, (list, dict)):
             raise ExtractionError("json_count needs an array or object")
         return len(target)
@@ -103,6 +109,9 @@ def compare(actual, op: str, expected) -> bool:
             return type(actual) is type(expected) and actual == expected
         if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
             return actual == expected
+        if isinstance(actual, str) and isinstance(expected, str):
+            # Shells and CLIs often append a final newline; that is not a product difference.
+            return actual == expected or actual.rstrip("\r\n") == expected.rstrip("\r\n")
         return type(actual) is type(expected) and actual == expected
     if op == "contains":
         return isinstance(actual, str) and render(expected) in actual
