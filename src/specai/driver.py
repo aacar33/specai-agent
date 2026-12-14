@@ -440,7 +440,20 @@ def _read(snapshot: Snapshot, step: dict):
     if kind == "present":
         control_id = str(step.get("id") or "").strip()
         if control_id:
-            return 1 if any(item.id == control_id for item in snapshot.controls) else 0
+            # Ids are reused across page updates. An id alone is not enough: the role (and name,
+            # when given) must still describe that control, or a later button can look like a
+            # removed checkbox.
+            role = str(step.get("role") or "")
+            wanted = " ".join(str(step.get("name") or "").split()).casefold()
+            for item in snapshot.controls:
+                if item.id != control_id:
+                    continue
+                if role and item.role != role:
+                    return 0
+                if wanted and " ".join(item.name.split()).casefold() != wanted:
+                    return 0
+                return 1
+            return 0
         count = len(_matching(snapshot, step))
         if count == 0 and str(step.get("role") or "") == "heading" and str(step.get("name") or "").strip():
             wanted = " ".join(str(step.get("name") or "").split()).casefold()

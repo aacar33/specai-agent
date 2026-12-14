@@ -1,6 +1,8 @@
+from specai.assertions import compare
 from specai.driver import (
     Control,
     Snapshot,
+    _read,
     click_uses_label,
     contract_page_url,
     controls_from_rows,
@@ -353,3 +355,31 @@ def test_actions_read_the_snapshot_they_leave_behind():
     assert result["status"] == "PASS"
     assert [item["actual"] for item in result["assertions"]] == ["Codex sample", "Form submitted\nReceived!", 0]
     assert page.clicked == ["remove"]
+
+
+def test_present_by_id_requires_matching_role_after_id_reuse():
+    snapshot = Snapshot(
+        "http://example/dynamic",
+        "Demo",
+        ["It's gone!"],
+        controls_from_rows(
+            [
+                {"id": "n1", "role": "button", "name": "Add", "element_id": "n1"},
+            ]
+        ),
+    )
+    # After Remove, id n1 is reused for Add. A checkbox present check must not count that button.
+    assert (
+        _read(
+            snapshot,
+            {"read": "present", "id": "n1", "role": "checkbox", "name": ""},
+        )
+        == 0
+    )
+    assert _read(snapshot, {"read": "present", "id": "n1", "role": "button", "name": "Add"}) == 1
+
+
+def test_string_equals_ignores_trailing_newlines():
+    assert compare("error: file not found: missing.txt\n", "equals", "error: file not found: missing.txt")
+    assert compare("ok", "equals", "ok")
+    assert not compare("other\n", "equals", "error: file not found: missing.txt")

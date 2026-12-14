@@ -179,6 +179,18 @@ def test_workspace_uses_a_venv(tmp_path):
     assert str(toolbox.venv) in result["stdout"].replace("\\\\", "\\") or toolbox.venv.name in result["stdout"]
 
 
+def test_shell_timeout_kills_a_child_that_keeps_pipes_open(tmp_path):
+    """Foreground servers must not wedge run_shell past the workspace timeout."""
+    import time
+
+    policy = Policy({"workspace": {"timeout_seconds": 2}}, tmp_path)
+    toolbox = Toolbox(policy, Recorder(tmp_path / "run"), tmp_path / "workspace")
+    start = time.time()
+    with pytest.raises(ToolError, match="Shell timed out after 2 s"):
+        toolbox.run_shell('python -c "import time; time.sleep(30)"')
+    assert time.time() - start < 15
+
+
 def test_playwright_skill_is_promoted(tmp_path):
     source = tmp_path / "ws" / ".pw-browsers" / "chromium"
     source.mkdir(parents=True)
@@ -211,6 +223,17 @@ def test_playwright_skill_is_promoted(tmp_path):
 def test_assertion_language(kind, arg, compare, expected, value, passed):
     assertion = {"field": "out", "extract": {"kind": kind, "arg": arg}, "compare": compare, "expected": expected}
     assert evaluate(assertion, {"out": value})["passed"] is passed
+
+
+def test_json_count_parses_a_json_array_embedded_as_a_string():
+    assertion = {
+        "field": "stdout",
+        "extract": {"kind": "json_count", "arg": "/body"},
+        "compare": "equals",
+        "expected": 3,
+    }
+    payload = json.dumps({"body": '[{"sku":"A1"},{"sku":"B2"},{"sku":"C3"}]', "status": 200})
+    assert evaluate(assertion, {"stdout": payload})["passed"] is True
 
 
 def test_missing_values_fail_with_a_reason():
